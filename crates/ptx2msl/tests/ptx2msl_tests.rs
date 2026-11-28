@@ -211,3 +211,86 @@ fn test_unsupported_instruction_fails_explicitly() {
     assert!(!compiled.ok);
     assert!(compiled.error_message.unwrap().contains("unsupported PTX instruction"));
 }
+
+#[test]
+fn test_volatile_acquire_release_and_nanosleep_coherency() {
+    let ptx = r#"
+.version 8.4
+.target sm_86
+.address_size 64
+
+.visible .entry coherency_ops(.param .u64 ptr) {
+    .shared .align 4 .b8 smem[16];
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<4>;
+
+    ld.param.u64 %rd0, [ptr];
+    ld.volatile.u32 %r0, [%rd0];
+    ld.volatile.u64 %rd1, [%rd0+8];
+    st.volatile.u32 [%rd0+16], %r0;
+    st.volatile.u64 [%rd0+24], %rd1;
+    ld.global.acquire.gpu.u32 %r1, [%rd0+32];
+    st.global.release.gpu.u32 [%rd0+40], %r1;
+    nanosleep.u32 64;
+    ld.shared.acquire.cta.u32 %r2, [smem];
+    st.shared.release.cta.u32 [smem+4], %r2;
+    ret;
+}
+"#;
+    let res = compile_ptx_to_msl(ptx).expect("should compile");
+    let msl = &res.msl_source;
+
+    // Preamble volatile device helpers use device-coherent 32-bit atomics with unaligned fallback
+    assert!(msl.contains("atomic_load_explicit((device atomic_uint*)(ulong)p, memory_order_relaxed)"));
+    assert!(msl.contains("atomic_store_explicit((device atomic_uint*)(ulong)p, v, memory_order_relaxed)"));
+    assert!(msl.contains("atomic_load_explicit((device atomic_uint*)(ulong)(p + 4), memory_order_relaxed)"));
+    assert!(msl.contains("atomic_store_explicit((device atomic_uint*)(ulong)(p + 4), _u.y, memory_order_relaxed)"));
+    assert!(!msl.contains("atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed"));
+
+    let k_pos = msl.find("kernel void coherency_ops").expect("kernel emitted");
+    let k_body = &msl[k_pos..];
+
+    // Generic volatile u32/u64 loads & stores dispatch to device atomic helpers when tag == 0
+    assert!(k_body.contains("((_la >> 56) == 0ul)"));
+    assert!(k_body.contains("if ((_sa >> 56) == 0ul)"));
+    assert!(k_body.contains("_ptx_ld_volatile_dev_u32"));
+    assert!(k_body.contains("_ptx_ld_volatile_dev_u64"));
+    assert!(k_body.contains("_ptx_st_volatile_dev_u32"));
+    assert!(k_body.contains("_ptx_st_volatile_dev_u64"));
+
+    let dev_fence = "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);";
+    let tg_fence = "atomic_thread_fence(mem_flags::mem_device_and_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);";
+
+    // ld.global.acquire.gpu.u32 [%rd0+32]: load before seq_cst device fence
+    let acq_off = k_body.find("32ul").expect("acquire offset");
+    let acq_block_start = k_body[..acq_off].rfind('{').expect("acq block start");
+    let acq_block_end = acq_off + k_body[acq_off..].find('}').expect("acq block end");
+    let acq_block = &k_body[acq_block_start..=acq_block_end];
+    let acq_ld_pos = acq_block.find("_ptx_ld_volatile_dev_u32").expect("acq load");
+    let acq_fence_pos = acq_block.find(dev_fence).expect("acq seq_cst fence");
+    assert!(acq_ld_pos < acq_fence_pos, "acquire fence must come after load: {acq_block}");
+
+    // st.global.release.gpu.u32 [%rd0+40]: seq_cst device fence before store
+    let rel_off = k_body.find("40ul").expect("release offset");
+    let rel_block_start = k_body[..rel_off].rfind('{').expect("rel block start");
+    let rel_block_end = rel_off + k_body[rel_off..].find('}').expect("rel block end");
+    let rel_block = &k_body[rel_block_start..=rel_block_end];
+    let rel_fence_pos = rel_block.find(dev_fence).expect("rel seq_cst fence");
+    let rel_st_pos = rel_block.find("_ptx_st_volatile_dev_u32").expect("rel store");
+    assert!(rel_fence_pos < rel_st_pos, "release fence must come before store: {rel_block}");
+
+    // nanosleep.u32 emits seq_cst device fence after the release store block
+    let after_rel = &k_body[rel_block_end + 1..];
+    let nano_fence_pos = after_rel.find(dev_fence).expect("nanosleep seq_cst fence");
+
+    // Shared acquire/release fences wrap volatile threadgroup accesses in order
+    let smem_acq_fence_pos = after_rel.find(tg_fence).expect("shared acquire fence");
+    assert!(nano_fence_pos < smem_acq_fence_pos);
+    let smem_acq_slice = &after_rel[nano_fence_pos..smem_acq_fence_pos];
+    assert!(smem_acq_slice.contains("*(volatile threadgroup uint*)"));
+
+    let after_smem_acq = &after_rel[smem_acq_fence_pos + tg_fence.len()..];
+    let smem_rel_fence_pos = after_smem_acq.find(tg_fence).expect("shared release fence");
+    let after_smem_rel_fence = &after_smem_acq[smem_rel_fence_pos + tg_fence.len()..];
+    assert!(after_smem_rel_fence.contains("*(volatile threadgroup uint*)"));
+}

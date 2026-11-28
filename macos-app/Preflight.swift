@@ -1,5 +1,11 @@
+import AppKit
+import CoreLocation
 import Foundation
 import Metal
+
+extension Notification.Name {
+    static let bambuScanLocationAuthChanged = Notification.Name("BambuScanLocationAuthChanged")
+}
 
 struct PreflightReport: Sendable {
     let isAppleSilicon: Bool
@@ -8,10 +14,71 @@ struct PreflightReport: Sendable {
     let supportsMetal3: Bool
     let unifiedMemoryBytes: UInt64
     let rosettaInstalled: Bool
+    let locationServicesEnabled: Bool
+    let locationStatus: CLAuthorizationStatus
+
+    var locationAuthorized: Bool {
+        LocationPermissionController.isAuthorized(status: locationStatus)
+    }
 
     var isReady: Bool {
         isAppleSilicon && supportsMetal3 && rosettaInstalled
     }
+}
+
+@MainActor
+final class LocationPermissionController: NSObject, CLLocationManagerDelegate {
+    static let shared = LocationPermissionController()
+
+    private let manager = CLLocationManager()
+
+    override init() {
+        super.init()
+        manager.delegate = self
+    }
+
+    var authorizationStatus: CLAuthorizationStatus {
+        manager.authorizationStatus
+    }
+
+    var isAuthorized: Bool {
+        Self.isAuthorized(status: manager.authorizationStatus)
+    }
+
+    nonisolated static func currentStatus() -> CLAuthorizationStatus {
+        CLLocationManager().authorizationStatus
+    }
+
+    nonisolated static func isAuthorized(status: CLAuthorizationStatus) -> Bool {
+        status == .authorizedAlways || status.rawValue == 4
+    }
+
+    func requestIfNeeded() {
+        if manager.authorizationStatus == .notDetermined {
+            manager.requestWhenInUseAuthorization()
+        }
+    }
+
+    func requestOrOpenSettings() {
+        if manager.authorizationStatus == .notDetermined {
+            manager.requestWhenInUseAuthorization()
+        } else {
+            openLocationSettings()
+        }
+    }
+
+    func openLocationSettings() {
+        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices")!
+        NSWorkspace.shared.open(url)
+    }
+
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        Task { @MainActor in
+            NotificationCenter.default.post(name: .bambuScanLocationAuthChanged, object: nil)
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
 }
 
 enum Preflight {
@@ -25,6 +92,8 @@ enum Preflight {
         let unifiedMem = UInt64(device?.recommendedMaxWorkingSetSize ?? 0)
 
         let rosettaOK = checkRosettaInstalled()
+        let locationServicesOK = CLLocationManager.locationServicesEnabled()
+        let locationStatus = LocationPermissionController.currentStatus()
 
         return PreflightReport(
             isAppleSilicon: isArm64,
@@ -32,7 +101,9 @@ enum Preflight {
             metalDeviceName: gpuName,
             supportsMetal3: metal3,
             unifiedMemoryBytes: unifiedMem,
-            rosettaInstalled: rosettaOK
+            rosettaInstalled: rosettaOK,
+            locationServicesEnabled: locationServicesOK,
+            locationStatus: locationStatus
         )
     }
 

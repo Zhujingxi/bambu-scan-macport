@@ -4,7 +4,7 @@ BUILD_DIR := $(ROOT)/build/metal-runtime
 
 CXX := clang++
 CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -fobjc-arc -arch arm64
-FRAMEWORKS := -framework Metal -framework Foundation
+FRAMEWORKS := -framework Metal -framework Foundation -framework IOKit
 
 all: $(BUILD_DIR)/libbs_metal.a $(BUILD_DIR)/bambuscan-ptx-compile $(BUILD_DIR)/bambuscan-engine-metal
 

@@ -47,7 +47,8 @@ enum CudartUnixOp {
     CUDART_UNIX_HOST_REGISTER     = 34,
     CUDART_UNIX_HOST_UNREGISTER   = 35,
     CUDART_UNIX_HOST_GET_DEVPTR   = 36,
-    CUDART_UNIX_DEVICE_WAIT_PTR_CHECK = 37
+    CUDART_UNIX_DEVICE_WAIT_PTR_CHECK = 37,
+    CUDART_UNIX_ARRAY_GET_INFO    = 38
 };
 
 typedef struct CudartInitArgs {
@@ -276,6 +277,20 @@ typedef struct CudartHostRegArgs {
     int32_t  cuda_err;
     uint64_t dev_ptr;
 } CudartHostRegArgs;
+
+typedef struct CudartArrayInfoArgs {
+    uint64_t array_handle;
+    uint64_t cpu_ptr;
+    uint64_t gpu_va;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t pitch;
+    uint32_t elem_bytes;
+    uint32_t channels;
+    uint32_t format_kind;
+    int32_t  cuda_err;
+} CudartArrayInfoArgs;
 
 #pragma pack(pop)
 

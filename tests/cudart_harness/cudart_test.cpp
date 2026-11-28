@@ -1,4 +1,6 @@
 #include <windows.h>
+#include <GL/gl.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,6 +9,13 @@
 #include <chrono>
 #include <string>
 #include <vector>
+
+#ifndef GL_RED
+#define GL_RED 0x1903
+#endif
+#ifndef GL_R32F
+#define GL_R32F 0x822E
+#endif
 
 struct dim3 {
     unsigned int x, y, z;
@@ -41,8 +50,15 @@ struct cudaDevicePropV2 {
     size_t   totalConstMem;
     int      major;
     int      minor;
-    uint8_t  rest[792 - 0x170];
+    size_t   textureAlignment;
+    size_t   texturePitchAlignment;
+    int      deviceOverlap;
+    int      multiProcessorCount;
+    uint8_t  rest[792 - 0x188];
 };
+
+static_assert(sizeof(cudaDevicePropV2) == 792, "cudaDevicePropV2 size mismatch");
+static_assert(offsetof(cudaDevicePropV2, multiProcessorCount) == 0x184, "multiProcessorCount offset mismatch");
 
 extern "C" {
     void ** __stdcall __cudaRegisterFatBinary(void *fatCubin);
@@ -76,11 +92,18 @@ extern "C" {
     int     __stdcall cudaEventSynchronize(void *event);
     int     __stdcall cudaEventElapsedTime(float *ms, void *start, void *end);
     cudaChannelFormatDesc __stdcall cudaCreateChannelDesc(int x, int y, int z, int w, int f);
+    int     __stdcall cudaGetChannelDesc(cudaChannelFormatDesc *desc, const void *array);
     int     __stdcall cudaMallocArray(void **array, const cudaChannelFormatDesc *desc, size_t w, size_t h, unsigned int flags);
     int     __stdcall cudaFreeArray(void *array);
     int     __stdcall cudaMemcpyToArray(void *dst, size_t wOff, size_t hOff, const void *src, size_t count, int kind);
+    int     __stdcall cudaMemcpy2DToArray(void *dst, size_t wOff, size_t hOff, const void *src, size_t spitch, size_t width, size_t height, int kind);
     int     __stdcall cudaCreateSurfaceObject(uint64_t *pSurf, const cudaResourceDesc *desc);
     int     __stdcall cudaDestroySurfaceObject(uint64_t surf);
+    int     __stdcall cudaGraphicsGLRegisterImage(void **resource, unsigned int image, unsigned int target, unsigned int flags);
+    int     __stdcall cudaGraphicsUnregisterResource(void *resource);
+    int     __stdcall cudaGraphicsMapResources(int count, void **resources, void *stream);
+    int     __stdcall cudaGraphicsUnmapResources(int count, void **resources, void *stream);
+    int     __stdcall cudaGraphicsSubResourceGetMappedArray(void **array, void *resource, unsigned int arrayIndex, unsigned int mipLevel);
     const char * __stdcall cudaGetErrorString(int err);
 }
 
@@ -369,6 +392,29 @@ DONE_G:
     ret;
 }
 
+.visible .entry k_surface_read(
+    .param .u64 p_surf,
+    .param .u64 p_out,
+    .param .u32 p_w
+)
+{
+    .reg .u32 %r<8>;
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd1, [p_surf];
+    ld.param.u64 %rd2, [p_out];
+    ld.param.u32 %r6, [p_w];
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, %tid.y;
+    mul.lo.u32 %r3, %r1, 4;
+    suld.b.2d.b32.trap %r5, [%rd1, {%r3, %r2}];
+    mad.lo.u32 %r7, %r2, %r6, %r1;
+    cvt.u64.u32 %rd3, %r7;
+    shl.b64 %rd3, %rd3, 2;
+    add.u64 %rd2, %rd2, %rd3;
+    st.global.u32 [%rd2], %r5;
+    ret;
+}
+
 .visible .entry k_spill_40k(
     .param .u64 p_in,
     .param .u64 p_out
@@ -475,6 +521,7 @@ static void stub_smem_matmul() {}
 static void stub_warp_atom_bits() {}
 static void stub_globals_inc() {}
 static void stub_surface_rw() {}
+static void stub_surface_read() {}
 static void stub_spill_40k() {}
 static void stub_func_local_test() {}
 
@@ -488,14 +535,20 @@ int main() {
 
     cudaDevicePropV2 prop{};
     CHECK(cudaGetDeviceProperties_v2(&prop, 0));
-    int warp_sz = 0, smem_attr = 0;
+    int warp_sz = 0, smem_attr = 0, mp = 0;
     CHECK(cudaDeviceGetAttribute(&warp_sz, 10, 0));
     CHECK(cudaDeviceGetAttribute(&smem_attr, 8, 0));
+    CHECK(cudaDeviceGetAttribute(&mp, 16, 0));
     size_t fmem = 0, tmem = 0;
     CHECK(cudaMemGetInfo(&fmem, &tmem));
-    printf("   GPU: %s, totalMem=%.2f GB, sharedMem=%zu (%d), warp=%d\n",
-           prop.name, (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0),
+    printf("   GPU: %s, cores=%d (prop=%d), totalMem=%.2f GB, sharedMem=%zu (%d), warp=%d\n",
+           prop.name, mp, prop.multiProcessorCount,
+           (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0),
            prop.sharedMemPerBlock, smem_attr, warp_sz);
+    if (mp <= 0 || mp != prop.multiProcessorCount) {
+        fprintf(stderr, "MP count verification failed: attr=%d prop=%d\n", mp, prop.multiProcessorCount);
+        return 1;
+    }
 
     // Cold fatbin compile timing
     FatBinBuilder fb;
@@ -513,6 +566,7 @@ int main() {
     __cudaRegisterFunction(h, (const char *)&stub_warp_atom_bits, (char *)"k_warp_atom_bits", "k_warp_atom_bits", -1, 0, 0, 0, 0, 0);
     __cudaRegisterFunction(h, (const char *)&stub_globals_inc, (char *)"k_globals_inc", "k_globals_inc", -1, 0, 0, 0, 0, 0);
     __cudaRegisterFunction(h, (const char *)&stub_surface_rw, (char *)"k_surface_rw", "k_surface_rw", -1, 0, 0, 0, 0, 0);
+    __cudaRegisterFunction(h, (const char *)&stub_surface_read, (char *)"k_surface_read", "k_surface_read", -1, 0, 0, 0, 0, 0);
     __cudaRegisterFunction(h, (const char *)&stub_spill_40k, (char *)"k_spill_40k", "k_spill_40k", -1, 0, 0, 0, 0, 0);
     __cudaRegisterFunction(h, (const char *)&stub_func_local_test, (char *)"k_func_local_test", "k_func_local_test", -1, 0, 0, 0, 0, 0);
 
@@ -761,6 +815,144 @@ int main() {
     }
     printf("10. Nested VFT .func + Unified Memory .local stack (32 threads): [0]=%u, [31]=%u OK\n", d_flout[0], d_flout[31]);
     CHECK(cudaFree(d_flout));
+
+    // Test 11: cudaMemcpy2DToArray with width_bytes < pitch + suld.b.2d verification
+    {
+        void *arr11 = nullptr;
+        cudaChannelFormatDesc cdesc11 = cudaCreateChannelDesc(32, 0, 0, 0, 1);
+        CHECK(cudaMallocArray(&arr11, &cdesc11, 8, 4, 0));
+        cudaChannelFormatDesc probe11{};
+        CHECK(cudaGetChannelDesc(&probe11, arr11));
+        if (probe11.x != 32 || probe11.y != 0 || probe11.z != 0 || probe11.w != 0 || probe11.f != 1) {
+            fprintf(stderr, "Test 11 cudaGetChannelDesc mismatch: {%d,%d,%d,%d,%d}\n",
+                    probe11.x, probe11.y, probe11.z, probe11.w, probe11.f);
+            return 1;
+        }
+        // Source 5 u32s per row (spitch=20), copy 3 u32s (width=12 < array pitch=32) for 3 rows into (wOff=8, hOff=1)
+        uint32_t host2d[3 * 5] = {};
+        for (uint32_t r = 0; r < 3; ++r) {
+            for (uint32_t c = 0; c < 5; ++c) {
+                host2d[r * 5 + c] = 2000u + r * 100u + c;
+            }
+        }
+        CHECK(cudaMemcpy2DToArray(arr11, 8, 1, host2d, 5 * sizeof(uint32_t), 3 * sizeof(uint32_t), 3, 1));
+        uint64_t surf11 = 0;
+        cudaResourceDesc rd11{};
+        rd11.resType = 0;
+        rd11.res.array.array = arr11;
+        CHECK(cudaCreateSurfaceObject(&surf11, &rd11));
+        uint32_t *d_r11 = nullptr;
+        CHECK(cudaMalloc((void **)&d_r11, 8 * 4 * sizeof(uint32_t)));
+        uint32_t w11 = 8;
+        void *args11[] = { &surf11, &d_r11, &w11 };
+        CHECK(cudaLaunchKernel((const void *)&stub_surface_read, dim3(1), dim3(8, 4, 1), args11, 0, nullptr));
+        CHECK(cudaDeviceSynchronize());
+        for (uint32_t y = 0; y < 4; ++y) {
+            for (uint32_t x = 0; x < 8; ++x) {
+                uint32_t got = d_r11[y * 8 + x];
+                uint32_t exp = (y >= 1 && y <= 3 && x >= 2 && x <= 4)
+                    ? (2000u + (y - 1) * 100u + (x - 2))
+                    : 0u;
+                if (got != exp) {
+                    fprintf(stderr, "Test 11 Memcpy2DToArray mismatch at (%u,%u): got %u expected %u\n",
+                            x, y, got, exp);
+                    return 1;
+                }
+            }
+        }
+        printf("11. cudaMemcpy2DToArray (width=12 < pitch=32) + suld.b.2d: (2,1)=%u (4,3)=%u OK\n",
+               d_r11[1 * 8 + 2], d_r11[3 * 8 + 4]);
+        CHECK(cudaFree(d_r11));
+        CHECK(cudaDestroySurfaceObject(surf11));
+        CHECK(cudaFreeArray(arr11));
+    }
+
+    // Test 12: CUDA-OpenGL Interop (WGL context + GL_TEXTURE_2D GL_R32F 4x4 + sust.b.2d -> glGetTexImage)
+    {
+        HWND hwnd = CreateWindowExA(0, "STATIC", "bs_wgl_interop_test", WS_POPUP,
+                                    0, 0, 16, 16, nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
+        if (!hwnd) { fprintf(stderr, "Test 12 CreateWindowExA failed (%lu)\n", GetLastError()); return 1; }
+        HDC hdc = GetDC(hwnd);
+        if (!hdc) { fprintf(stderr, "Test 12 GetDC failed\n"); DestroyWindow(hwnd); return 1; }
+        PIXELFORMATDESCRIPTOR pfd{};
+        pfd.nSize = sizeof(pfd);
+        pfd.nVersion = 1;
+        pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+        pfd.iPixelType = PFD_TYPE_RGBA;
+        pfd.cColorBits = 32;
+        pfd.cAlphaBits = 8;
+        pfd.iLayerType = PFD_MAIN_PLANE;
+        int pf = ChoosePixelFormat(hdc, &pfd);
+        if (!pf || !SetPixelFormat(hdc, pf, &pfd)) {
+            fprintf(stderr, "Test 12 Choose/SetPixelFormat failed (%lu)\n", GetLastError());
+            ReleaseDC(hwnd, hdc); DestroyWindow(hwnd); return 1;
+        }
+        HGLRC glrc = wglCreateContext(hdc);
+        if (!glrc || !wglMakeCurrent(hdc, glrc)) {
+            fprintf(stderr, "Test 12 wglCreateContext/MakeCurrent failed (%lu)\n", GetLastError());
+            if (glrc) wglDeleteContext(glrc);
+            ReleaseDC(hwnd, hdc); DestroyWindow(hwnd); return 1;
+        }
+
+        GLuint tex = 0;
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        uint32_t init_tex[16] = {};
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, 4, 4, 0, GL_RED, GL_FLOAT, init_tex);
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        void *gl_res = nullptr;
+        CHECK(cudaGraphicsGLRegisterImage(&gl_res, tex, GL_TEXTURE_2D, 2 /* WriteDiscard */));
+        CHECK(cudaGraphicsMapResources(1, &gl_res, nullptr));
+        void *gl_arr = nullptr;
+        CHECK(cudaGraphicsSubResourceGetMappedArray(&gl_arr, gl_res, 0, 0));
+        cudaChannelFormatDesc gdesc{};
+        CHECK(cudaGetChannelDesc(&gdesc, gl_arr));
+        if (gdesc.x != 32 || gdesc.y != 0 || gdesc.z != 0 || gdesc.w != 0 || gdesc.f != 2) {
+            fprintf(stderr, "Test 12 GL array channel desc mismatch: {%d,%d,%d,%d,%d}\n",
+                    gdesc.x, gdesc.y, gdesc.z, gdesc.w, gdesc.f);
+            return 1;
+        }
+        uint64_t gl_surf = 0;
+        cudaResourceDesc grd{};
+        grd.resType = 0;
+        grd.res.array.array = gl_arr;
+        CHECK(cudaCreateSurfaceObject(&gl_surf, &grd));
+        uint32_t *d_gl_out = nullptr;
+        CHECK(cudaMalloc((void **)&d_gl_out, 16 * sizeof(uint32_t)));
+        void *args_gl[] = { &gl_surf, &d_gl_out };
+        CHECK(cudaLaunchKernel((const void *)&stub_surface_rw, dim3(1), dim3(4, 4, 1), args_gl, 0, nullptr));
+        CHECK(cudaGraphicsUnmapResources(1, &gl_res, nullptr));
+
+        uint32_t gl_pixels[16] = {};
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, gl_pixels);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        for (uint32_t y = 0; y < 4; ++y) {
+            for (uint32_t x = 0; x < 4; ++x) {
+                uint32_t idx = y * 4 + x;
+                uint32_t exp = 100u + x + y;
+                if (gl_pixels[idx] != exp || d_gl_out[idx] != exp) {
+                    fprintf(stderr, "Test 12 CUDA-GL interop mismatch at (%u,%u): gl=%u kern=%u exp=%u\n",
+                            x, y, gl_pixels[idx], d_gl_out[idx], exp);
+                    return 1;
+                }
+            }
+        }
+        printf("12. CUDA-GL Interop 4x4 GL_R32F: gl[0]=%u gl[15]=%u OK\n", gl_pixels[0], gl_pixels[15]);
+
+        CHECK(cudaFree(d_gl_out));
+        CHECK(cudaDestroySurfaceObject(gl_surf));
+        CHECK(cudaGraphicsUnregisterResource(gl_res));
+        glDeleteTextures(1, &tex);
+        wglMakeCurrent(nullptr, nullptr);
+        wglDeleteContext(glrc);
+        ReleaseDC(hwnd, hdc);
+        DestroyWindow(hwnd);
+    }
 
     CHECK(cudaEventDestroy(ev_s));
     CHECK(cudaEventDestroy(ev_e));

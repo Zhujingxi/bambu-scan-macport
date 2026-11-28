@@ -1,6 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <iphlpapi.h>
 #include <windows.h>
 #include <wlanapi.h>
+#include <ctype.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -208,6 +211,185 @@ typedef struct WlanClientSlot {
 static CRITICAL_SECTION g_clients_cs;
 static BOOL g_cs_init = FALSE;
 static WlanClientSlot g_clients[MAX_WLAN_CLIENTS];
+
+/* ---------- Windows Adapter GUID <-> CoreWLAN Unix GUID Map ---------- */
+
+typedef struct WlanGuidMapEntry {
+    BOOL    valid;
+    GUID    win_guid;
+    uint8_t unix_guid[16];
+} WlanGuidMapEntry;
+
+static WlanGuidMapEntry g_guid_map[BS_MAX_WLAN_IFACES];
+
+static int ascii_stricmp(const char *a, const char *b) {
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a);
+        int cb = tolower((unsigned char)*b);
+        if (ca != cb) return ca - cb;
+        ++a;
+        ++b;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+static int hex_digit_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static BOOL parse_hex_uint(const char *s, int digits, uint32_t *out) {
+    uint32_t v = 0;
+    for (int i = 0; i < digits; ++i) {
+        int d = hex_digit_val(s[i]);
+        if (d < 0) return FALSE;
+        v = (v << 4) | (uint32_t)d;
+    }
+    *out = v;
+    return TRUE;
+}
+
+static BOOL parse_braced_guid(const char *s, GUID *out) {
+    if (!s || !out) return FALSE;
+    if (strlen(s) != 38) return FALSE;
+    if (s[0] != '{' || s[9] != '-' || s[14] != '-' ||
+        s[19] != '-' || s[24] != '-' || s[37] != '}') {
+        return FALSE;
+    }
+    uint32_t d1 = 0, d2 = 0, d3 = 0;
+    if (!parse_hex_uint(s + 1, 8, &d1) ||
+        !parse_hex_uint(s + 10, 4, &d2) ||
+        !parse_hex_uint(s + 15, 4, &d3)) {
+        return FALSE;
+    }
+    GUID g;
+    memset(&g, 0, sizeof(g));
+    g.Data1 = (unsigned long)d1;
+    g.Data2 = (unsigned short)d2;
+    g.Data3 = (unsigned short)d3;
+    static const int byte_offsets[8] = {20, 22, 25, 27, 29, 31, 33, 35};
+    for (int i = 0; i < 8; ++i) {
+        uint32_t b = 0;
+        if (!parse_hex_uint(s + byte_offsets[i], 2, &b)) return FALSE;
+        g.Data4[i] = (unsigned char)b;
+    }
+    *out = g;
+    return TRUE;
+}
+
+static void resolve_iphlpapi_guid(const BsWlanInterfaceWire *src, GUID *out_guid) {
+    if (!src || !out_guid) return;
+
+    ULONG buf_len = 16384;
+    PIP_ADAPTER_ADDRESSES addrs = NULL;
+    ULONG gaa_rc = ERROR_BUFFER_OVERFLOW;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        addrs = (PIP_ADAPTER_ADDRESSES)HeapAlloc(GetProcessHeap(), 0, buf_len);
+        if (!addrs) break;
+        gaa_rc = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, NULL, addrs, &buf_len);
+        if (gaa_rc != ERROR_BUFFER_OVERFLOW) break;
+        HeapFree(GetProcessHeap(), 0, addrs);
+        addrs = NULL;
+    }
+
+    if (gaa_rc == NO_ERROR && addrs != NULL) {
+        GUID best_guid;
+        memset(&best_guid, 0, sizeof(best_guid));
+        int best_prio = 99; /* 1 = exact MAC, 2 = bsd_name match, 3 = IEEE 802.11 */
+
+        for (PIP_ADAPTER_ADDRESSES aa = addrs; aa != NULL; aa = aa->Next) {
+            GUID g;
+            if (!parse_braced_guid(aa->AdapterName, &g)) {
+                continue;
+            }
+            int prio = 99;
+            if (src->hw_mac_valid && aa->PhysicalAddressLength == 6u &&
+                memcmp(aa->PhysicalAddress, src->hw_mac, 6) == 0) {
+                prio = 1;
+            } else if (src->bsd_name[0] != '\0') {
+                char *fn_utf8 = wide_to_utf8_alloc(aa->FriendlyName, NULL);
+                if (fn_utf8 && ascii_stricmp(fn_utf8, src->bsd_name) == 0) {
+                    prio = 2;
+                }
+                if (fn_utf8) HeapFree(GetProcessHeap(), 0, fn_utf8);
+
+                if (prio > 2) {
+                    char *desc_utf8 = wide_to_utf8_alloc(aa->Description, NULL);
+                    if (desc_utf8 && ascii_stricmp(desc_utf8, src->bsd_name) == 0) {
+                        prio = 2;
+                    }
+                    if (desc_utf8) HeapFree(GetProcessHeap(), 0, desc_utf8);
+                }
+            }
+            if (prio > 3 && aa->IfType == IF_TYPE_IEEE80211) {
+                prio = 3;
+            }
+            if (prio < best_prio) {
+                best_prio = prio;
+                best_guid = g;
+                if (best_prio == 1) break;
+            }
+        }
+        HeapFree(GetProcessHeap(), 0, addrs);
+        if (best_prio <= 3) {
+            *out_guid = best_guid;
+            return;
+        }
+    } else if (addrs) {
+        HeapFree(GetProcessHeap(), 0, addrs);
+    }
+
+    memcpy(out_guid, src->guid, 16);
+}
+
+static void record_guid_mapping(const GUID *win_guid, const uint8_t unix_guid[16]) {
+    if (!win_guid || !g_cs_init) return;
+    EnterCriticalSection(&g_clients_cs);
+    int free_idx = -1;
+    for (int i = 0; i < (int)BS_MAX_WLAN_IFACES; ++i) {
+        if (g_guid_map[i].valid) {
+            if (memcmp(g_guid_map[i].unix_guid, unix_guid, 16) == 0 ||
+                memcmp(&g_guid_map[i].win_guid, win_guid, sizeof(GUID)) == 0) {
+                g_guid_map[i].win_guid = *win_guid;
+                memcpy(g_guid_map[i].unix_guid, unix_guid, 16);
+                LeaveCriticalSection(&g_clients_cs);
+                return;
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    int slot = (free_idx >= 0) ? free_idx : 0;
+    g_guid_map[slot].valid = TRUE;
+    g_guid_map[slot].win_guid = *win_guid;
+    memcpy(g_guid_map[slot].unix_guid, unix_guid, 16);
+    LeaveCriticalSection(&g_clients_cs);
+}
+
+static void translate_win_to_unix_guid(const GUID *win_guid, uint8_t out_unix[16]) {
+    if (!win_guid) {
+        memset(out_unix, 0, 16);
+        return;
+    }
+    if (g_cs_init) {
+        EnterCriticalSection(&g_clients_cs);
+        for (int i = 0; i < (int)BS_MAX_WLAN_IFACES; ++i) {
+            if (g_guid_map[i].valid &&
+                memcmp(&g_guid_map[i].win_guid, win_guid, sizeof(GUID)) == 0) {
+                memcpy(out_unix, g_guid_map[i].unix_guid, 16);
+                LeaveCriticalSection(&g_clients_cs);
+                return;
+            }
+        }
+        LeaveCriticalSection(&g_clients_cs);
+    }
+    memcpy(out_unix, win_guid, 16);
+}
 
 /* Synthetic magic pointer encoding for HANDLE validation */
 #define HANDLE_FROM_INDEX(i) ((HANDLE)(ULONG_PTR)(0x574C0000u + (ULONG_PTR)(i)))
@@ -485,7 +667,10 @@ DWORD WINAPI WlanEnumInterfaces(HANDLE hClientHandle, PVOID pReserved,
     for (DWORD i = 0; i < count; ++i) {
         const BsWlanInterfaceWire *src = &wire->ifaces[i];
         PWLAN_INTERFACE_INFO dst = &list->InterfaceInfo[i];
-        memcpy(&dst->InterfaceGuid, src->guid, sizeof(GUID));
+        GUID win_guid;
+        resolve_iphlpapi_guid(src, &win_guid);
+        record_guid_mapping(&win_guid, src->guid);
+        dst->InterfaceGuid = win_guid;
         dst->isState = (WLAN_INTERFACE_STATE)src->state;
 
         char desc[256];
@@ -519,11 +704,12 @@ DWORD WINAPI WlanQueryInterface(HANDLE hClientHandle, const GUID *pInterfaceGuid
         GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(BsWlanInterfaceWire));
     if (!wire) return ERROR_NOT_ENOUGH_MEMORY;
 
-    GUID guid_copy = *pInterfaceGuid;
+    uint8_t unix_guid[16];
+    translate_win_to_unix_guid(pInterfaceGuid, unix_guid);
     WlanUnixParams params;
     memset(&params, 0, sizeof(params));
-    params.in_ptr = (uint64_t)(uintptr_t)&guid_copy;
-    params.in_len = (uint32_t)sizeof(guid_copy);
+    params.in_ptr = (uint64_t)(uintptr_t)unix_guid;
+    params.in_len = (uint32_t)sizeof(unix_guid);
     params.out_ptr = (uint64_t)(uintptr_t)wire;
     params.out_cap = (uint32_t)sizeof(*wire);
 
@@ -641,7 +827,7 @@ DWORD WINAPI WlanScan(HANDLE hClientHandle, const GUID *pInterfaceGuid,
 
     BsWlanScanReq sreq;
     memset(&sreq, 0, sizeof(sreq));
-    memcpy(sreq.guid, pInterfaceGuid, 16);
+    translate_win_to_unix_guid(pInterfaceGuid, sreq.guid);
     if (pDot11Ssid && pDot11Ssid->uSSIDLength > 0) {
         uint32_t len = pDot11Ssid->uSSIDLength;
         if (len > DOT11_SSID_MAX_LENGTH) len = DOT11_SSID_MAX_LENGTH;
@@ -681,11 +867,12 @@ DWORD WINAPI WlanGetAvailableNetworkList(HANDLE hClientHandle,
         GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(BsWlanNetworksResp));
     if (!wire) return ERROR_NOT_ENOUGH_MEMORY;
 
-    GUID guid_copy = *pInterfaceGuid;
+    uint8_t unix_guid[16];
+    translate_win_to_unix_guid(pInterfaceGuid, unix_guid);
     WlanUnixParams params;
     memset(&params, 0, sizeof(params));
-    params.in_ptr = (uint64_t)(uintptr_t)&guid_copy;
-    params.in_len = (uint32_t)sizeof(guid_copy);
+    params.in_ptr = (uint64_t)(uintptr_t)unix_guid;
+    params.in_len = (uint32_t)sizeof(unix_guid);
     params.out_ptr = (uint64_t)(uintptr_t)wire;
     params.out_cap = (uint32_t)sizeof(*wire);
 
@@ -757,7 +944,7 @@ DWORD WINAPI WlanSetProfile(HANDLE hClientHandle, const GUID *pInterfaceGuid,
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     BsWlanProfileReq *preq = (BsWlanProfileReq *)req_buf;
-    memcpy(preq->guid, pInterfaceGuid, 16);
+    translate_win_to_unix_guid(pInterfaceGuid, preq->guid);
     preq->xml_len = xml_len;
     preq->flags = (dwFlags << 1) | (bOverwrite ? 1u : 0u);
     memcpy(req_buf + sizeof(BsWlanProfileReq), xml_utf8, xml_len);
@@ -790,7 +977,7 @@ DWORD WINAPI WlanGetProfile(HANDLE hClientHandle, const GUID *pInterfaceGuid,
 
     BsWlanProfileReq preq;
     memset(&preq, 0, sizeof(preq));
-    memcpy(preq.guid, pInterfaceGuid, 16);
+    translate_win_to_unix_guid(pInterfaceGuid, preq.guid);
     snprintf(preq.profile_name, sizeof(preq.profile_name), "%s", name_utf8);
     if (pdwFlags) preq.flags = *pdwFlags;
     HeapFree(GetProcessHeap(), 0, name_utf8);
@@ -843,11 +1030,12 @@ DWORD WINAPI WlanGetProfileList(HANDLE hClientHandle, const GUID *pInterfaceGuid
         GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(BsWlanProfileListResp));
     if (!wire) return ERROR_NOT_ENOUGH_MEMORY;
 
-    GUID guid_copy = *pInterfaceGuid;
+    uint8_t unix_guid[16];
+    translate_win_to_unix_guid(pInterfaceGuid, unix_guid);
     WlanUnixParams params;
     memset(&params, 0, sizeof(params));
-    params.in_ptr = (uint64_t)(uintptr_t)&guid_copy;
-    params.in_len = (uint32_t)sizeof(guid_copy);
+    params.in_ptr = (uint64_t)(uintptr_t)unix_guid;
+    params.in_len = (uint32_t)sizeof(unix_guid);
     params.out_ptr = (uint64_t)(uintptr_t)wire;
     params.out_cap = (uint32_t)sizeof(*wire);
 
@@ -892,7 +1080,7 @@ DWORD WINAPI WlanDeleteProfile(HANDLE hClientHandle, const GUID *pInterfaceGuid,
 
     BsWlanProfileReq preq;
     memset(&preq, 0, sizeof(preq));
-    memcpy(preq.guid, pInterfaceGuid, 16);
+    translate_win_to_unix_guid(pInterfaceGuid, preq.guid);
     snprintf(preq.profile_name, sizeof(preq.profile_name), "%s", name_utf8);
     HeapFree(GetProcessHeap(), 0, name_utf8);
 
@@ -914,7 +1102,7 @@ DWORD WINAPI WlanConnect(HANDLE hClientHandle, const GUID *pInterfaceGuid,
 
     BsWlanConnectReq creq;
     memset(&creq, 0, sizeof(creq));
-    memcpy(creq.guid, pInterfaceGuid, 16);
+    translate_win_to_unix_guid(pInterfaceGuid, creq.guid);
     creq.mode = (uint32_t)pConnectionParameters->wlanConnectionMode;
 
     if (pConnectionParameters->strProfile) {
@@ -969,11 +1157,12 @@ DWORD WINAPI WlanDisconnect(HANDLE hClientHandle, const GUID *pInterfaceGuid,
     if (pReserved != NULL || !pInterfaceGuid) return ERROR_INVALID_PARAMETER;
     if (!validate_client(hClientHandle)) return ERROR_INVALID_HANDLE;
 
-    GUID guid_copy = *pInterfaceGuid;
+    uint8_t unix_guid[16];
+    translate_win_to_unix_guid(pInterfaceGuid, unix_guid);
     WlanUnixParams params;
     memset(&params, 0, sizeof(params));
-    params.in_ptr = (uint64_t)(uintptr_t)&guid_copy;
-    params.in_len = (uint32_t)sizeof(guid_copy);
+    params.in_ptr = (uint64_t)(uintptr_t)unix_guid;
+    params.in_len = (uint32_t)sizeof(unix_guid);
 
     DWORD err = call_unix(WLAN_UNIX_DISCONNECT, &params);
     if (err == ERROR_SUCCESS) {
@@ -996,10 +1185,12 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         DisableThreadLibraryCalls(hinst);
         if (!g_cs_init) {
             InitializeCriticalSection(&g_clients_cs);
+            memset(g_guid_map, 0, sizeof(g_guid_map));
             g_cs_init = TRUE;
         }
     } else if (reason == DLL_PROCESS_DETACH) {
         if (g_cs_init && reserved == NULL) {
+            memset(g_guid_map, 0, sizeof(g_guid_map));
             DeleteCriticalSection(&g_clients_cs);
             g_cs_init = FALSE;
         }

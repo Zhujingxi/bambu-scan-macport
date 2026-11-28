@@ -39,6 +39,7 @@ $(WIN_TEST): wlan_test.c | $(BUILD_DIR)
 	$(MAKE) -C $(WLAN_DLL)
 	$(CC_PE) -O2 -Wall -Wextra -Werror -std=c11 \
 		wlan_test.c $(WLAN_DLL)/build/libwlanapi.a \
+		-liphlpapi -lws2_32 \
 		-o $@
 
 clean:

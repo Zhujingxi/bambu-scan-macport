@@ -258,7 +258,7 @@ int CUDARTAPI cudaDeviceGetAttribute(int *value, int attr, int device) {
     ensure_init_cached();
     int max_thr = g_cached_init.max_threads_per_block ? (int)g_cached_init.max_threads_per_block : 1024;
     int max_smem = g_cached_init.max_threadgroup_mem ? (int)g_cached_init.max_threadgroup_mem : 32768;
-    int mp = g_cached_init.mp_count ? (int)g_cached_init.mp_count : 40;
+    int mp = g_cached_init.mp_count ? (int)g_cached_init.mp_count : 10;
     switch (attr) {
         case 1: *value = max_thr; break;           /* cudaDevAttrMaxThreadsPerBlock */
         case 2: case 3: *value = max_thr; break;   /* MaxBlockDimX/Y */
@@ -307,7 +307,7 @@ static void fill_device_prop_common(uint8_t *p, size_t sz) {
     uint64_t total_mem = g_cached_init.total_global_mem ? g_cached_init.total_global_mem : (32ull << 30);
     uint64_t smem = g_cached_init.max_threadgroup_mem ? g_cached_init.max_threadgroup_mem : 32768ull;
     uint32_t max_thr = g_cached_init.max_threads_per_block ? g_cached_init.max_threads_per_block : 1024u;
-    uint32_t mp = g_cached_init.mp_count ? g_cached_init.mp_count : 40u;
+    uint32_t mp = g_cached_init.mp_count ? g_cached_init.mp_count : 10u;
 
     /* Verified offsets against ExtractedApp/cudart64_12.dll */
     *(uint64_t *)(p + 0x120) = total_mem;
@@ -722,7 +722,16 @@ int CUDARTAPI cudaEventElapsedTime(float *ms, void *start, void *end) {
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
-/* ---- Arrays, Surfaces, and OpenGL Interop Staging ---- */
+/* ---- Arrays, Surfaces, and OpenGL Interop ---- */
+
+static uint32_t channel_desc_to_format_kind(const bs_cudaChannelFormatDesc *desc) {
+    uint32_t eb = (uint32_t)((desc->x + desc->y + desc->z + desc->w) / 8);
+    uint32_t ch = (uint32_t)((desc->x > 0) + (desc->y > 0) + (desc->z > 0) + (desc->w > 0));
+    uint32_t cb = (ch > 0 && eb >= ch) ? (eb / ch) : (eb ? eb : 4u);
+    if (desc->f == 2) return (cb == 2u) ? 5u : 2u;
+    if (desc->f == 0) return (cb == 4u) ? 3u : (cb == 2u ? 1u : 0u);
+    return (cb == 1u) ? 0u : (cb == 2u ? 1u : 4u);
+}
 
 bs_cudaChannelFormatDesc CUDARTAPI cudaCreateChannelDesc(int x, int y, int z, int w, int f) {
     bs_cudaChannelFormatDesc d = { x, y, z, w, f };
@@ -730,9 +739,22 @@ bs_cudaChannelFormatDesc CUDARTAPI cudaCreateChannelDesc(int x, int y, int z, in
 }
 
 int CUDARTAPI cudaGetChannelDesc(bs_cudaChannelFormatDesc *desc, const void *array) {
-    (void)array;
-    if (!desc) return set_last_err(1);
-    desc->x = 32; desc->y = 0; desc->z = 0; desc->w = 0; desc->f = 1;
+    if (!desc || !array) return set_last_err(1);
+    CudartArrayInfoArgs info;
+    memset(&info, 0, sizeof(info));
+    info.array_handle = (uint64_t)(uintptr_t)array;
+    unix_call(CUDART_UNIX_ARRAY_GET_INFO, &info);
+    if (info.cuda_err) return set_last_err(info.cuda_err);
+    uint32_t ch = info.channels ? info.channels : 1u;
+    int bits = (int)((info.elem_bytes * 8u) / ch);
+    int f = 1;
+    if (info.format_kind == 2u || info.format_kind == 5u) f = 2;
+    else if (info.format_kind == 3u) f = 0;
+    desc->x = (ch >= 1u) ? bits : 0;
+    desc->y = (ch >= 2u) ? bits : 0;
+    desc->z = (ch >= 3u) ? bits : 0;
+    desc->w = (ch >= 4u) ? bits : 0;
+    desc->f = f;
     return 0;
 }
 
@@ -741,7 +763,7 @@ int CUDARTAPI cudaMallocArray(void **array, const bs_cudaChannelFormatDesc *desc
     uint32_t eb = (uint32_t)((desc->x + desc->y + desc->z + desc->w) / 8);
     if (eb == 0) eb = 4;
     uint32_t ch = (desc->x > 0) + (desc->y > 0) + (desc->z > 0) + (desc->w > 0);
-    uint32_t fk = (desc->f == 2) ? 2u : (eb == 1 ? 0u : (eb == 2 ? 1u : 4u));
+    uint32_t fk = channel_desc_to_format_kind(desc);
     CudartArrayAllocArgs a = { 0, (uint32_t)width, (uint32_t)(height ? height : 1), 1u, eb, ch ? ch : 1u, fk, flags, 0 };
     unix_call(CUDART_UNIX_ARRAY_ALLOC, &a);
     *array = (void *)(uintptr_t)a.array_handle;
@@ -754,7 +776,8 @@ int CUDARTAPI cudaMalloc3DArray(void **array, const bs_cudaChannelFormatDesc *de
     uint32_t eb = (uint32_t)((desc->x + desc->y + desc->z + desc->w) / 8);
     if (eb == 0) eb = 4;
     uint32_t ch = (desc->x > 0) + (desc->y > 0) + (desc->z > 0) + (desc->w > 0);
-    CudartArrayAllocArgs a = { 0, (uint32_t)extent.width, (uint32_t)(extent.height ? extent.height : 1), (uint32_t)(extent.depth ? extent.depth : 1), eb, ch ? ch : 1u, 4u, flags, 0 };
+    uint32_t fk = channel_desc_to_format_kind(desc);
+    CudartArrayAllocArgs a = { 0, (uint32_t)extent.width, (uint32_t)(extent.height ? extent.height : 1), (uint32_t)(extent.depth ? extent.depth : 1), eb, ch ? ch : 1u, fk, flags, 0 };
     unix_call(CUDART_UNIX_ARRAY_ALLOC, &a);
     *array = (void *)(uintptr_t)a.array_handle;
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
@@ -811,29 +834,286 @@ int CUDARTAPI cudaGetSurfaceObjectResourceDesc(bs_cudaResourceDesc *pResDesc, ui
     return 0;
 }
 
-/* OpenGL Interop staging objects backed by Unified Memory arrays */
+/* Lazy OpenGL/WGL entrypoints resolved from opengl32.dll without static linkage */
+#define BS_GL_TEXTURE_2D                  0x0DE1u
+#define BS_GL_TEXTURE_RECTANGLE           0x84F5u
+#define BS_GL_TEXTURE_BINDING_2D          0x8069u
+#define BS_GL_TEXTURE_BINDING_RECTANGLE   0x84F6u
+#define BS_GL_TEXTURE_WIDTH               0x1000u
+#define BS_GL_TEXTURE_HEIGHT              0x1001u
+#define BS_GL_TEXTURE_INTERNAL_FORMAT     0x1003u
+#define BS_GL_UNPACK_ROW_LENGTH           0x0CF2u
+#define BS_GL_UNPACK_ALIGNMENT            0x0CF5u
+#define BS_GL_PACK_ROW_LENGTH             0x0D02u
+#define BS_GL_PACK_ALIGNMENT              0x0D05u
+#define BS_GL_PIXEL_PACK_BUFFER           0x88EBu
+#define BS_GL_PIXEL_UNPACK_BUFFER         0x88ECu
+#define BS_GL_PIXEL_PACK_BUFFER_BINDING   0x88EDu
+#define BS_GL_PIXEL_UNPACK_BUFFER_BINDING 0x88EFu
+#define BS_GL_ARRAY_BUFFER                0x8892u
+#define BS_GL_ARRAY_BUFFER_BINDING        0x8894u
+#define BS_GL_BUFFER_SIZE                 0x8764u
+
+#define BS_GL_RED                         0x1903u
+#define BS_GL_RG                          0x8227u
+#define BS_GL_RGBA                        0x1908u
+#define BS_GL_RED_INTEGER                 0x8D94u
+#define BS_GL_UNSIGNED_BYTE               0x1401u
+#define BS_GL_UNSIGNED_SHORT              0x1403u
+#define BS_GL_INT                         0x1404u
+#define BS_GL_UNSIGNED_INT                0x1405u
+#define BS_GL_FLOAT                       0x1406u
+#define BS_GL_HALF_FLOAT                  0x140Bu
+
+#define BS_GL_R8                          0x8229
+#define BS_GL_R16                         0x822A
+#define BS_GL_R16F                        0x822D
+#define BS_GL_R32F                        0x822E
+#define BS_GL_RG32F                       0x8230
+#define BS_GL_R32I                        0x8235
+#define BS_GL_R32UI                       0x8236
+#define BS_GL_RGBA8                       0x8058
+#define BS_GL_RGBA16F                     0x881A
+#define BS_GL_RGBA32F                     0x8814
+
+typedef void * (WINAPI *pfn_wglGetCurrentContext)(void);
+typedef void * (WINAPI *pfn_wglGetProcAddress)(const char *);
+typedef void (WINAPI *pfn_glGetIntegerv)(unsigned int pname, int *data);
+typedef void (WINAPI *pfn_glBindTexture)(unsigned int target, unsigned int texture);
+typedef void (WINAPI *pfn_glGetTexLevelParameteriv)(unsigned int target, int level, unsigned int pname, int *params);
+typedef void (WINAPI *pfn_glTexSubImage2D)(unsigned int target, int level, int xoffset, int yoffset, int width, int height, unsigned int format, unsigned int type, const void *pixels);
+typedef void (WINAPI *pfn_glGetTexImage)(unsigned int target, int level, unsigned int format, unsigned int type, void *pixels);
+typedef void (WINAPI *pfn_glPixelStorei)(unsigned int pname, int param);
+typedef void (WINAPI *pfn_glBindBuffer)(unsigned int target, unsigned int buffer);
+typedef void (WINAPI *pfn_glGetBufferParameteriv)(unsigned int target, unsigned int pname, int *params);
+typedef void (WINAPI *pfn_glBufferSubData)(unsigned int target, intptr_t offset, intptr_t size, const void *data);
+typedef void (WINAPI *pfn_glGetBufferSubData)(unsigned int target, intptr_t offset, intptr_t size, void *data);
+
+static struct {
+    HMODULE gl_mod;
+    int core_loaded;
+    pfn_wglGetCurrentContext wglGetCurrentContext;
+    pfn_wglGetProcAddress wglGetProcAddress;
+    pfn_glGetIntegerv glGetIntegerv;
+    pfn_glBindTexture glBindTexture;
+    pfn_glGetTexLevelParameteriv glGetTexLevelParameteriv;
+    pfn_glTexSubImage2D glTexSubImage2D;
+    pfn_glGetTexImage glGetTexImage;
+    pfn_glPixelStorei glPixelStorei;
+    pfn_glBindBuffer glBindBuffer;
+    pfn_glGetBufferParameteriv glGetBufferParameteriv;
+    pfn_glBufferSubData glBufferSubData;
+    pfn_glGetBufferSubData glGetBufferSubData;
+} g_gl;
+
+static int ensure_gl_core(void) {
+    if (!g_gl.gl_mod) {
+        g_gl.gl_mod = GetModuleHandleA("opengl32.dll");
+        if (!g_gl.gl_mod) return 0;
+    }
+    if (!g_gl.core_loaded) {
+        g_gl.wglGetCurrentContext = (pfn_wglGetCurrentContext)(void *)GetProcAddress(g_gl.gl_mod, "wglGetCurrentContext");
+        g_gl.wglGetProcAddress = (pfn_wglGetProcAddress)(void *)GetProcAddress(g_gl.gl_mod, "wglGetProcAddress");
+        g_gl.glGetIntegerv = (pfn_glGetIntegerv)(void *)GetProcAddress(g_gl.gl_mod, "glGetIntegerv");
+        g_gl.glBindTexture = (pfn_glBindTexture)(void *)GetProcAddress(g_gl.gl_mod, "glBindTexture");
+        g_gl.glGetTexLevelParameteriv = (pfn_glGetTexLevelParameteriv)(void *)GetProcAddress(g_gl.gl_mod, "glGetTexLevelParameteriv");
+        g_gl.glTexSubImage2D = (pfn_glTexSubImage2D)(void *)GetProcAddress(g_gl.gl_mod, "glTexSubImage2D");
+        g_gl.glGetTexImage = (pfn_glGetTexImage)(void *)GetProcAddress(g_gl.gl_mod, "glGetTexImage");
+        g_gl.glPixelStorei = (pfn_glPixelStorei)(void *)GetProcAddress(g_gl.gl_mod, "glPixelStorei");
+        g_gl.core_loaded = 1;
+    }
+    return g_gl.wglGetCurrentContext && g_gl.glGetIntegerv && g_gl.glBindTexture &&
+           g_gl.glGetTexLevelParameteriv && g_gl.glTexSubImage2D &&
+           g_gl.glGetTexImage && g_gl.glPixelStorei;
+}
+
+static void *resolve_gl_proc(const char *name) {
+    void *p = NULL;
+    if (g_gl.wglGetProcAddress) {
+        p = g_gl.wglGetProcAddress(name);
+        if ((uintptr_t)p <= 3u || (intptr_t)p == -1) p = NULL;
+    }
+    if (!p && g_gl.gl_mod) {
+        p = (void *)GetProcAddress(g_gl.gl_mod, name);
+    }
+    return p;
+}
+
+static int ensure_gl_buffer_procs(void) {
+    if (!ensure_gl_core() || !g_gl.wglGetCurrentContext()) return 0;
+    if (!g_gl.glBindBuffer) g_gl.glBindBuffer = (pfn_glBindBuffer)resolve_gl_proc("glBindBuffer");
+    if (!g_gl.glGetBufferParameteriv) g_gl.glGetBufferParameteriv = (pfn_glGetBufferParameteriv)resolve_gl_proc("glGetBufferParameteriv");
+    if (!g_gl.glBufferSubData) g_gl.glBufferSubData = (pfn_glBufferSubData)resolve_gl_proc("glBufferSubData");
+    if (!g_gl.glGetBufferSubData) g_gl.glGetBufferSubData = (pfn_glGetBufferSubData)resolve_gl_proc("glGetBufferSubData");
+    return g_gl.glBindBuffer && g_gl.glGetBufferParameteriv &&
+           g_gl.glBufferSubData && g_gl.glGetBufferSubData;
+}
+
+static unsigned int gl_tex_binding_pname(unsigned int target) {
+    if (target == BS_GL_TEXTURE_RECTANGLE) return BS_GL_TEXTURE_BINDING_RECTANGLE;
+    return BS_GL_TEXTURE_BINDING_2D;
+}
+
+static void gl_internal_fmt_to_cuda(
+    int internal_fmt,
+    bs_cudaChannelFormatDesc *out_desc,
+    unsigned int *out_fmt,
+    unsigned int *out_type
+) {
+    switch (internal_fmt) {
+        case BS_GL_R32F:
+        case (int)BS_GL_RED:
+            *out_desc = cudaCreateChannelDesc(32, 0, 0, 0, 2);
+            *out_fmt = BS_GL_RED;
+            *out_type = BS_GL_FLOAT;
+            break;
+        case BS_GL_R32UI:
+            *out_desc = cudaCreateChannelDesc(32, 0, 0, 0, 1);
+            *out_fmt = BS_GL_RED_INTEGER;
+            *out_type = BS_GL_UNSIGNED_INT;
+            break;
+        case BS_GL_R32I:
+            *out_desc = cudaCreateChannelDesc(32, 0, 0, 0, 0);
+            *out_fmt = BS_GL_RED_INTEGER;
+            *out_type = BS_GL_INT;
+            break;
+        case BS_GL_R16F:
+            *out_desc = cudaCreateChannelDesc(16, 0, 0, 0, 2);
+            *out_fmt = BS_GL_RED;
+            *out_type = BS_GL_HALF_FLOAT;
+            break;
+        case BS_GL_R16:
+            *out_desc = cudaCreateChannelDesc(16, 0, 0, 0, 1);
+            *out_fmt = BS_GL_RED;
+            *out_type = BS_GL_UNSIGNED_SHORT;
+            break;
+        case BS_GL_R8:
+            *out_desc = cudaCreateChannelDesc(8, 0, 0, 0, 1);
+            *out_fmt = BS_GL_RED;
+            *out_type = BS_GL_UNSIGNED_BYTE;
+            break;
+        case BS_GL_RG32F:
+            *out_desc = cudaCreateChannelDesc(32, 32, 0, 0, 2);
+            *out_fmt = BS_GL_RG;
+            *out_type = BS_GL_FLOAT;
+            break;
+        case BS_GL_RGBA32F:
+            *out_desc = cudaCreateChannelDesc(32, 32, 32, 32, 2);
+            *out_fmt = BS_GL_RGBA;
+            *out_type = BS_GL_FLOAT;
+            break;
+        case BS_GL_RGBA16F:
+            *out_desc = cudaCreateChannelDesc(16, 16, 16, 16, 2);
+            *out_fmt = BS_GL_RGBA;
+            *out_type = BS_GL_HALF_FLOAT;
+            break;
+        case BS_GL_RGBA8:
+        case (int)BS_GL_RGBA:
+        default:
+            *out_desc = cudaCreateChannelDesc(8, 8, 8, 8, 1);
+            *out_fmt = BS_GL_RGBA;
+            *out_type = BS_GL_UNSIGNED_BYTE;
+            break;
+    }
+}
+
+/* OpenGL Interop resources backed by zero-copy Unified Memory arrays/buffers */
 typedef struct GraphicsRes {
     void *array;
     void *dev_ptr;
     size_t size_bytes;
+    int is_buffer;
+    unsigned int gl_id;
+    unsigned int gl_target;
+    unsigned int reg_flags;
+    int width;
+    int height;
+    unsigned int gl_format;
+    unsigned int gl_type;
+    void *array_cpu_ptr;
+    bs_cudaChannelFormatDesc chan_desc;
 } GraphicsRes;
 
 int CUDARTAPI cudaGraphicsGLRegisterImage(void **resource, unsigned int image, unsigned int target, unsigned int flags) {
-    (void)image; (void)target; (void)flags;
     if (!resource) return set_last_err(1);
     GraphicsRes *gr = (GraphicsRes *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(GraphicsRes));
+    if (!gr) return set_last_err(2);
+
+    unsigned int tex_target = target ? target : BS_GL_TEXTURE_2D;
+    int tex_w = 2048;
+    int tex_h = 2048;
     bs_cudaChannelFormatDesc desc = cudaCreateChannelDesc(8, 8, 8, 8, 1);
-    cudaMallocArray(&gr->array, &desc, 2048, 2048, 0);
+    unsigned int gl_fmt = BS_GL_RGBA;
+    unsigned int gl_type = BS_GL_UNSIGNED_BYTE;
+
+    if (ensure_gl_core() && g_gl.wglGetCurrentContext() != NULL && image != 0) {
+        int prev_tex = 0, w = 0, h = 0, internal_fmt = 0;
+        g_gl.glGetIntegerv(gl_tex_binding_pname(tex_target), &prev_tex);
+        g_gl.glBindTexture(tex_target, image);
+        g_gl.glGetTexLevelParameteriv(tex_target, 0, BS_GL_TEXTURE_WIDTH, &w);
+        g_gl.glGetTexLevelParameteriv(tex_target, 0, BS_GL_TEXTURE_HEIGHT, &h);
+        g_gl.glGetTexLevelParameteriv(tex_target, 0, BS_GL_TEXTURE_INTERNAL_FORMAT, &internal_fmt);
+        g_gl.glBindTexture(tex_target, (unsigned int)prev_tex);
+        if (w > 0 && h > 0) {
+            tex_w = w;
+            tex_h = h;
+            gl_internal_fmt_to_cuda(internal_fmt, &desc, &gl_fmt, &gl_type);
+        }
+    }
+
+    int err = cudaMallocArray(&gr->array, &desc, (size_t)tex_w, (size_t)tex_h, 0);
+    if (err != 0) {
+        HeapFree(GetProcessHeap(), 0, gr);
+        return err;
+    }
+
+    CudartArrayInfoArgs info;
+    memset(&info, 0, sizeof(info));
+    info.array_handle = (uint64_t)(uintptr_t)gr->array;
+    unix_call(CUDART_UNIX_ARRAY_GET_INFO, &info);
+    if (info.cuda_err == 0) {
+        gr->array_cpu_ptr = (void *)(uintptr_t)info.cpu_ptr;
+    }
+
+    gr->is_buffer = 0;
+    gr->gl_id = image;
+    gr->gl_target = tex_target;
+    gr->reg_flags = flags;
+    gr->width = tex_w;
+    gr->height = tex_h;
+    gr->gl_format = gl_fmt;
+    gr->gl_type = gl_type;
+    gr->chan_desc = desc;
+    gr->size_bytes = (size_t)tex_w * (size_t)tex_h * (size_t)((desc.x + desc.y + desc.z + desc.w) / 8);
     *resource = gr;
     return 0;
 }
 
 int CUDARTAPI cudaGraphicsGLRegisterBuffer(void **resource, unsigned int buffer, unsigned int flags) {
-    (void)buffer; (void)flags;
     if (!resource) return set_last_err(1);
     GraphicsRes *gr = (GraphicsRes *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(GraphicsRes));
-    gr->size_bytes = 4096;
-    cudaMalloc(&gr->dev_ptr, gr->size_bytes);
+    if (!gr) return set_last_err(2);
+
+    size_t buf_sz = 4096;
+    if (ensure_gl_buffer_procs() && buffer != 0) {
+        int prev_buf = 0, queried_sz = 0;
+        g_gl.glGetIntegerv(BS_GL_ARRAY_BUFFER_BINDING, &prev_buf);
+        g_gl.glBindBuffer(BS_GL_ARRAY_BUFFER, buffer);
+        g_gl.glGetBufferParameteriv(BS_GL_ARRAY_BUFFER, BS_GL_BUFFER_SIZE, &queried_sz);
+        g_gl.glBindBuffer(BS_GL_ARRAY_BUFFER, (unsigned int)prev_buf);
+        if (queried_sz > 0) buf_sz = (size_t)queried_sz;
+    }
+
+    gr->is_buffer = 1;
+    gr->gl_id = buffer;
+    gr->gl_target = BS_GL_ARRAY_BUFFER;
+    gr->reg_flags = flags;
+    gr->size_bytes = buf_sz;
+    int err = cudaMalloc(&gr->dev_ptr, gr->size_bytes);
+    if (err != 0) {
+        HeapFree(GetProcessHeap(), 0, gr);
+        return err;
+    }
     *resource = gr;
     return 0;
 }
@@ -848,13 +1128,86 @@ int CUDARTAPI cudaGraphicsUnregisterResource(void *resource) {
 }
 
 int CUDARTAPI cudaGraphicsMapResources(int count, void **resources, void *stream) {
-    (void)count; (void)resources; (void)stream;
+    if (count < 0 || (count > 0 && !resources)) return set_last_err(1);
+    int err = cudaStreamSynchronize(stream);
+    if (err != 0) return err;
+
+    int has_gl = (ensure_gl_core() && g_gl.wglGetCurrentContext() != NULL);
+    for (int i = 0; i < count; ++i) {
+        GraphicsRes *gr = (GraphicsRes *)resources[i];
+        if (!gr) return set_last_err(400);
+        if (!(gr->reg_flags & 2u /* WriteDiscard */) && has_gl && gr->gl_id != 0) {
+            if (!gr->is_buffer && gr->array_cpu_ptr) {
+                int prev_tex = 0, prev_align = 4, prev_row_len = 0, prev_pack_buf = 0;
+                g_gl.glGetIntegerv(gl_tex_binding_pname(gr->gl_target), &prev_tex);
+                g_gl.glGetIntegerv(BS_GL_PACK_ALIGNMENT, &prev_align);
+                g_gl.glGetIntegerv(BS_GL_PACK_ROW_LENGTH, &prev_row_len);
+                if (ensure_gl_buffer_procs()) {
+                    g_gl.glGetIntegerv(BS_GL_PIXEL_PACK_BUFFER_BINDING, &prev_pack_buf);
+                    if (prev_pack_buf != 0) g_gl.glBindBuffer(BS_GL_PIXEL_PACK_BUFFER, 0);
+                }
+                g_gl.glPixelStorei(BS_GL_PACK_ALIGNMENT, 1);
+                g_gl.glPixelStorei(BS_GL_PACK_ROW_LENGTH, 0);
+                g_gl.glBindTexture(gr->gl_target, gr->gl_id);
+                g_gl.glGetTexImage(gr->gl_target, 0, gr->gl_format, gr->gl_type, gr->array_cpu_ptr);
+                g_gl.glBindTexture(gr->gl_target, (unsigned int)prev_tex);
+                g_gl.glPixelStorei(BS_GL_PACK_ALIGNMENT, prev_align);
+                g_gl.glPixelStorei(BS_GL_PACK_ROW_LENGTH, prev_row_len);
+                if (prev_pack_buf != 0 && g_gl.glBindBuffer) {
+                    g_gl.glBindBuffer(BS_GL_PIXEL_PACK_BUFFER, (unsigned int)prev_pack_buf);
+                }
+            } else if (gr->is_buffer && gr->dev_ptr && ensure_gl_buffer_procs()) {
+                int prev_buf = 0;
+                g_gl.glGetIntegerv(BS_GL_ARRAY_BUFFER_BINDING, &prev_buf);
+                g_gl.glBindBuffer(BS_GL_ARRAY_BUFFER, gr->gl_id);
+                g_gl.glGetBufferSubData(BS_GL_ARRAY_BUFFER, 0, (intptr_t)gr->size_bytes, gr->dev_ptr);
+                g_gl.glBindBuffer(BS_GL_ARRAY_BUFFER, (unsigned int)prev_buf);
+            }
+        }
+    }
     return 0;
 }
 
 int CUDARTAPI cudaGraphicsUnmapResources(int count, void **resources, void *stream) {
-    (void)count; (void)resources; (void)stream;
-    return cudaStreamSynchronize(stream);
+    if (count < 0 || (count > 0 && !resources)) return set_last_err(1);
+    int err = cudaStreamSynchronize(stream);
+    if (err != 0) return err;
+
+    int has_gl = (ensure_gl_core() && g_gl.wglGetCurrentContext() != NULL);
+    for (int i = 0; i < count; ++i) {
+        GraphicsRes *gr = (GraphicsRes *)resources[i];
+        if (!gr) return set_last_err(400);
+        if (!(gr->reg_flags & 1u /* ReadOnly */) && has_gl && gr->gl_id != 0) {
+            if (!gr->is_buffer && gr->array_cpu_ptr) {
+                int prev_tex = 0, prev_align = 4, prev_row_len = 0, prev_unpack_buf = 0;
+                g_gl.glGetIntegerv(gl_tex_binding_pname(gr->gl_target), &prev_tex);
+                g_gl.glGetIntegerv(BS_GL_UNPACK_ALIGNMENT, &prev_align);
+                g_gl.glGetIntegerv(BS_GL_UNPACK_ROW_LENGTH, &prev_row_len);
+                if (ensure_gl_buffer_procs()) {
+                    g_gl.glGetIntegerv(BS_GL_PIXEL_UNPACK_BUFFER_BINDING, &prev_unpack_buf);
+                    if (prev_unpack_buf != 0) g_gl.glBindBuffer(BS_GL_PIXEL_UNPACK_BUFFER, 0);
+                }
+                g_gl.glPixelStorei(BS_GL_UNPACK_ALIGNMENT, 1);
+                g_gl.glPixelStorei(BS_GL_UNPACK_ROW_LENGTH, 0);
+                g_gl.glBindTexture(gr->gl_target, gr->gl_id);
+                g_gl.glTexSubImage2D(gr->gl_target, 0, 0, 0, gr->width, gr->height,
+                                     gr->gl_format, gr->gl_type, gr->array_cpu_ptr);
+                g_gl.glBindTexture(gr->gl_target, (unsigned int)prev_tex);
+                g_gl.glPixelStorei(BS_GL_UNPACK_ALIGNMENT, prev_align);
+                g_gl.glPixelStorei(BS_GL_UNPACK_ROW_LENGTH, prev_row_len);
+                if (prev_unpack_buf != 0 && g_gl.glBindBuffer) {
+                    g_gl.glBindBuffer(BS_GL_PIXEL_UNPACK_BUFFER, (unsigned int)prev_unpack_buf);
+                }
+            } else if (gr->is_buffer && gr->dev_ptr && ensure_gl_buffer_procs()) {
+                int prev_buf = 0;
+                g_gl.glGetIntegerv(BS_GL_ARRAY_BUFFER_BINDING, &prev_buf);
+                g_gl.glBindBuffer(BS_GL_ARRAY_BUFFER, gr->gl_id);
+                g_gl.glBufferSubData(BS_GL_ARRAY_BUFFER, 0, (intptr_t)gr->size_bytes, gr->dev_ptr);
+                g_gl.glBindBuffer(BS_GL_ARRAY_BUFFER, (unsigned int)prev_buf);
+            }
+        }
+    }
+    return 0;
 }
 
 int CUDARTAPI cudaGraphicsSubResourceGetMappedArray(void **array, void *resource, unsigned int arrayIndex, unsigned int mipLevel) {

@@ -15,7 +15,8 @@ FRAMEWORKS := \
 	-framework CoreWLAN \
 	-framework CoreLocation \
 	-framework Foundation \
-	-framework Accelerate
+	-framework Accelerate \
+	-framework IOKit
 
 TARGET := bambuscan-engine
 

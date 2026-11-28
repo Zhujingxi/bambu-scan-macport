@@ -130,6 +130,10 @@ static inline int bs_ipc_connect_socket(const char *sock_path) {
         close(fd);
         return -1;
     }
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     return fd;
 }
 
@@ -163,8 +167,18 @@ static inline void bs_ipc_try_spawn_engine(const char *sock_path) {
     }
 }
 
-static inline int bs_ipc_ensure_connected(BsIpcClient *c) {
+static inline int bs_ipc_ensure_connected_env(BsIpcClient *c, const char *preferred_env) {
     if (c->fd >= 0) return 0;
+    if (preferred_env && preferred_env[0]) {
+        const char *pref = getenv(preferred_env);
+        if (pref && pref[0]) {
+            int fd = bs_ipc_connect_socket(pref);
+            if (fd >= 0) {
+                c->fd = fd;
+                return 0;
+            }
+        }
+    }
     char sock_path[1024];
     bs_ipc_default_sock_path(sock_path, sizeof(sock_path));
     int fd = bs_ipc_connect_socket(sock_path);
@@ -177,9 +191,14 @@ static inline int bs_ipc_ensure_connected(BsIpcClient *c) {
     return 0;
 }
 
+static inline int bs_ipc_ensure_connected(BsIpcClient *c) {
+    return bs_ipc_ensure_connected_env(c, NULL);
+}
+
 /* Sends request and receives response header + payload (caller frees *out_resp if non-NULL). */
-static inline int bs_ipc_call(
+static inline int bs_ipc_call_with_preferred_env(
     BsIpcClient *c,
+    const char  *preferred_env,
     uint32_t     cmd,
     const void  *req_payload,
     uint32_t     req_len,
@@ -194,7 +213,7 @@ static inline int bs_ipc_call(
     if (out_status) *out_status = BS_ERR_IO;
 
     pthread_mutex_lock(&c->lock);
-    if (bs_ipc_ensure_connected(c) != 0) {
+    if (bs_ipc_ensure_connected_env(c, preferred_env) != 0) {
         pthread_mutex_unlock(&c->lock);
         return -1;
     }
@@ -212,7 +231,7 @@ static inline int bs_ipc_call(
         close(c->fd);
         c->fd = -1;
         /* Retry once on broken pipe */
-        if (bs_ipc_ensure_connected(c) != 0 ||
+        if (bs_ipc_ensure_connected_env(c, preferred_env) != 0 ||
             bs_ipc_write_full(c->fd, &hdr, sizeof(hdr)) != 0 ||
             (req_len > 0 && bs_ipc_write_full(c->fd, req_payload, req_len) != 0)) {
             if (c->fd >= 0) { close(c->fd); c->fd = -1; }
@@ -257,6 +276,22 @@ static inline int bs_ipc_call(
     if (out_status) *out_status = resp_hdr.status;
     pthread_mutex_unlock(&c->lock);
     return 0;
+}
+
+static inline int bs_ipc_call(
+    BsIpcClient *c,
+    uint32_t     cmd,
+    const void  *req_payload,
+    uint32_t     req_len,
+    uint32_t    *out_status,
+    void       **out_resp,
+    uint32_t    *out_resp_len,
+    int         *out_fd
+) {
+    return bs_ipc_call_with_preferred_env(
+        c, NULL, cmd, req_payload, req_len,
+        out_status, out_resp, out_resp_len, out_fd
+    );
 }
 
 #endif /* BAMBUSCAN_UNIX_IPC_H */
