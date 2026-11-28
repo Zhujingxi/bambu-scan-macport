@@ -11,7 +11,7 @@
 | :--- | :--- | :--- |
 | **1. Adapter Type `0` vs `1`/`2` Gating** | **No Blocker — [`native/wlan-runtime/bs_wlan.m`](file:///Users/jingxi/.t3/worktrees/bambu-scan-macport/t3-64096de3-2599d77d174bc0c8/native/wlan-runtime/bs_wlan.m) needs NO change** | `"Apple CoreWLAN Wi-Fi (en1) [MAC]"` maps to host adapter `type = 0` (`self_develop = false`). `scan_device.dll` scan/connect/disconnect do not inspect `type`; `services.dll` falls back to index `0`; `userinterface_b.dll` selects `type = 0` via `score < 4` (`score = 1` disconnected, `3` connected). Startup `CheckNetworkCardDriver()` returns `state = 0` (NOT `1`) when no MediaTek USB dongle (`0E8D/363E:7961`) is attached, so no driver install prompt is triggered. |
 | **2. Network Protocol & Dual-NIC (`en0`/`en1`)** | **Disjoint subnets work cleanly; same-subnet collision is a routing risk** | Discovery uses UDP `32001`/`32002` (`scan_device.dll`) and `32003`/`32004` (`sss_io.dll`), `SO_BROADCAST`, and `WSARecvMsg` (`0xC8000006` `SIO_GET_EXTENSION_FUNCTION_POINTER` + `WSAID_WSARECVMSG`) to record `local_ip`, then explicitly `bind()`s all 4 post-discovery TCP channels (cmd, data, heartbeat, probe) to `local_ip`. Separate `en0`/`en1` subnets isolate traffic cleanly even when `en0` holds the default route. |
-| **3. USB 3.1 Wired Mode & Driver Stack** | **Blocked under stock Wine on macOS without a USB shim** | Zero PE imports of `winusb.dll`/`libusb*.dll`/`setupapi.dll` in `scan_device.dll` or `sss_io.dll` — instead both **statically link `libusb`** (dynamically loading `SetupAPI`, `Cfgmgr32`, `WinUSB`, `libusbK`, `libusb0`, `UsbDk`), target VID/PID `(0x39ED, 0x0004)` and `(0x807C, 0x706D)`, require 3 vendor-specific (`0xFF`) interfaces / 5 bulk endpoints, and enforce `libusb_get_device_speed() >= 4` (SuperSpeed). |
+| **3. USB 3.1 Wired Mode & Driver Stack** | **Working via the `wine-dlls` USB stack (wineusb.sys / winusb.dll / setupapi proxy), see HARDWARE_TEST_CHECKLIST §6.1** | Zero PE imports of `winusb.dll`/`libusb*.dll`/`setupapi.dll` in `scan_device.dll` or `sss_io.dll` — instead both **statically link `libusb`** (dynamically loading `SetupAPI`, `Cfgmgr32`, `WinUSB`, `libusbK`, `libusb0`, `UsbDk`), target VID/PID `(0x39ED, 0x0004)` and `(0x807C, 0x706D)`, require 3 vendor-specific (`0xFF`) interfaces / 5 bulk endpoints, and enforce `libusb_get_device_speed() >= 4` (SuperSpeed). |
 
 ---
 
@@ -133,6 +133,8 @@ Neither `scan_device.dll`, `sss_io.dll`, nor `userinterface_b.dll` hardcodes a s
 ---
 
 ## 3. USB 3.1 Wired Protocol & NSIS `$INSTDIR/Drivers` Inventory
+
+> **2026-11-28 update:** approach 1 below is implemented in `wine-dlls/wineusb`, `wine-dlls/winusb` and `wine-dlls/setupapi`; the app connects to a real S1 over USB at SuperSpeed. The device presents 4 vendor interfaces (Camera Control / Event / Stream + one unnamed) with 7 bulk endpoints (`01/81`, `02/82`, `83`, `03/84`, 1024-byte max packet), not 3 interfaces / 5 endpoints.
 
 ### 3.1 In-RAM NSIS 3.x Installer Inventory (`/Users/jingxi/Downloads/Bambu_Scan_01.00.00.50_public_win64.exe`)
 

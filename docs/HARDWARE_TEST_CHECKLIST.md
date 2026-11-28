@@ -139,7 +139,7 @@ Load `D:\torus_noisy.obj` and `D:\sphere_cloud.asc` inside Bambu Scan to validat
 WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree=d;mshtml=d;cudart64_12=b;rc_super_resolution=b;wlanapi=b;nvinfer_10=b;gpu_info=b;vcruntime140_threads=b;vcomp140=n,b;opengl32=n,b"
 ```
 - **`opengl32=n,b`**: Loads bundled Mesa `llvmpipe` (`opengl32.dll` + `libgallium_wgl.dll`, Mesa `26.3.1`, copied beside `Bambu Scan.exe` from `Contents/Resources/wine/mesa/`) for OpenGL 4.6 Core / GLSL 440–460 (`SceneRenderer` fails on macOS's OpenGL 4.1 ceiling).
-- **`vcomp140=n,b`**: Allows an optional native MSVC `vcomp140.dll` in `C:\BambuScan\` if supplied (`$INSTDIR/Bambu Scan/` itself does not ship `vcomp140.dll` because it lives inside the skipped `VC_redist.x64.exe` prerequisites). When falling back to Wine 11's builtin `vcomp140.dll`, `_vcomp_for_dynamic_init` logs `fixme:vcomp` on `0x61`/`0x62`/`0x63` flags and falls back to guided dynamic scheduling (`mode = 3`), completing `100/100` iterations on all 6 flags cleanly.
+- **`vcomp140=n,b`**: Allows an optional native MSVC `vcomp140.dll` in `C:\BambuScan\` if supplied (`$INSTDIR/Bambu Scan/` itself does not ship `vcomp140.dll` because it lives inside the skipped `VC_redist.x64.exe` prerequisites). When falling back to Wine 11's builtin `vcomp140.dll`, `_vcomp_for_dynamic_init` logs `fixme:vcomp` on `0x61`/`0x62`/`0x63` flags and falls back to guided dynamic scheduling (`mode = 3`), completing `100/100` iterations on all 6 flags cleanly. Wine 11 leaves the 64-bit pair `_vcomp_for_dynamic_init_i8`/`_next_i8` as aborting stubs, and `core_grail.dll`/`post_vale.dll` call them while saving a scan (the app died with `c0000409`). `wine-dlls/vcomp140` replaces the builtin with a proxy that forwards everything to Wine's `vcomp.dll` and implements that pair on top of the 32-bit scheduler.
 - **CUDA/Metal trace logging**: Set `BAMBUSCAN_CUDA_TRACE=1` (`wine-dlls/cudart64_12/cudart64_12_unix.c`) when launching to log kernel registration failures, launches, and batch errors to `Logs/wine.log` (and optionally `BAMBUSCAN_WINEDEBUG=...` to override the default `WINEDEBUG=-all`):
   ```bash
   BAMBUSCAN_CUDA_TRACE=1 open "dist/Bambu Scan.app"
@@ -166,7 +166,7 @@ export WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree=d;mshtml=d;vcomp140=n,b;o
 # 1. Verify Mesa llvmpipe OpenGL 4.6 + GLSL 440/460 compilation
 (cd "$C_APP" && "$APP_BIN/wine" 'C:\BambuScan\glprobe.exe')
 
-# 2. Verify vcomp140 OpenMP dynamic-loop flags (0x42, 0x62, 0x41, 0x61, 0x43, 0x63 -> 100/100)
+# 2. Verify vcomp140 OpenMP dynamic-loop flags (0x42, 0x62, 0x41, 0x61, 0x43, 0x63 -> 100/100), 32- and 64-bit
 (cd "$C_APP" && "$APP_BIN/wine" 'C:\BambuScan\vcomp_test.exe')
 
 rm -f "$C_APP/glprobe.exe" "$C_APP/vcomp_test.exe"
@@ -264,11 +264,25 @@ Inside `Bambu Scan.app` itself (without `BAMBUSCAN_WLAN_DRY_RUN`), `WlanConnect`
 
 ## 6. Physical Bambu Lab S1 Hardware Checklist & Triage Paths
 
-### 6.1 Known Open Gap: USB 3.1 Wired Scanning
+### 6.1 USB 3.1 Wired Scanning
 
-- **USB 3.1 wired scanning is currently unaudited/unimplemented under stock Wine on macOS** (see [docs/SCAN_DEVICE_AUDIT.md](SCAN_DEVICE_AUDIT.md) Section 3 for full reverse-engineering findings).
-- `NSISExtractor.swift` skips `$INSTDIR/Drivers`, and `scan_device.dll` / `sss_io.dll` statically link Windows `libusb` (`WinUSB` / `SetupAPI` / `Cfgmgr32` / `libusb_get_device_speed() >= 4`), which Wine on macOS does not implement for SuperSpeed bulk transfers.
-- **Use Wi-Fi 6 (`en1`) mode for all initial hardware bring-up.** Do not attempt USB-wired scanner bring-up under Wine in this build.
+The S1 works over USB through a Wine USB stack built in `wine-dlls/` (verified 2026-11-28 with S1 `39ED:0004`, 5 Gb/s):
+
+- `wineusb.sys` + `wineusb.so` (IOKit): bus driver exposing a SuperSpeed root hub and `USB\VID_39ED&PID_0004\<serial>` (`Service=WinUSB`), answering the hub IOCTLs libusb uses for descriptors and speed. Only `39ED:0004` and `807C:706D` are exposed.
+- `winusb.dll`: WinUSB API over the driver (Wine's is all stubs); no isochronous support.
+- `setupapi.dll`: forwarding proxy to Wine's original (`setupapw.dll`) that adds `SPDRP_ENUMERATOR_NAME` and `CM_Get_Parent`, both required by libusb's WinUSB backend.
+- The launcher registers the `wineusb` service on `root\wine\wineusb` (see `WineManager.applyRegistryOverrides`).
+
+Check it without the app (same libusb 1.0.30 backend as `scan_device.dll` / `sss_io.dll`):
+
+```bash
+make -C tests/usb_harness
+cp tests/usb_harness/build/usb_probe.exe "$HOME/Library/Application Support/BambuScan/WinePrefix/drive_c/"
+WINEPREFIX="$HOME/Library/Application Support/BambuScan/WinePrefix" LIBUSB_DEBUG=3 \
+  "dist/Bambu Scan.app/Contents/Resources/wine/bin/wine" 'C:\usb_probe.exe'   # expect speed super, RESULT: PASS
+```
+
+While the app runs, `ioreg -p IOService -l -w0 -r -n "Bambu Lab S1"` shows `winedevice.exe` user clients on each interface; their `IOMemoryDescriptor` counters grow with traffic. Only one process can own the device: quit other USB tools first.
 
 ### 6.2 Hardware-Day Wi-Fi 6 Bring-Up Sequence
 
