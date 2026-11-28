@@ -19,6 +19,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -155,6 +157,7 @@ struct BsStream {
     uint64_t              stream_id;
     id<MTLCommandQueue>   queue;
     id<MTLCommandBuffer>  last_cmd_buf;
+    __weak id<MTLCommandBuffer> detached_wait_buf;
 };
 
 struct BsEvent {
@@ -205,10 +208,79 @@ struct BsMetalContext {
     std::unordered_map<uint64_t, BsModule>    modules;
     std::unordered_map<uint64_t, BsKernel>    kernels;
     std::unordered_map<uint64_t, BsStream>    streams;
+    std::vector<id<MTLCommandQueue>>           free_stream_queues;
     std::unordered_map<uint64_t, BsEvent>     events;
     std::unordered_map<uint64_t, BsArray>     arrays;
     std::unordered_map<uint64_t, BsSurface>   surfaces;
+    std::mutex                                keepwarm_lock;
+    std::condition_variable                   keepwarm_cv;
+    pthread_t                                 keepwarm_thread = nullptr;
+    double                                    keepwarm_until_ms = 0;
+    bool                                      keepwarm_stop = false;
 };
+
+// The GPU idles down between sync points: launch+sync after a 3 ms gap costs ~890 us cold vs ~165 us kept warm.
+static void *bs_gpu_keepwarm(void *arg) {
+    BsMetalContext *ctx = (BsMetalContext *)arg;
+    pthread_setname_np("bs-gpu-keepwarm");
+    @autoreleasepool {
+        id<MTLCommandQueue> queue = [ctx->device newCommandQueue];
+        id<MTLLibrary> lib = [ctx->device newLibraryWithSource:
+            @"kernel void bs_keepwarm(device unsigned int *scratch [[buffer(0)]]) { *scratch = 1; }"
+            options:nil error:nullptr];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"bs_keepwarm"];
+        id<MTLComputePipelineState> pso = fn ? [ctx->device newComputePipelineStateWithFunction:fn error:nullptr] : nil;
+        id<MTLBuffer> scratch = [ctx->device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+        if (!queue || !pso || !scratch) return nullptr;
+
+        std::unique_lock<std::mutex> lock(ctx->keepwarm_lock);
+        while (!ctx->keepwarm_stop) {
+            if (bs_now_ms() >= ctx->keepwarm_until_ms) {
+                ctx->keepwarm_cv.wait(lock);
+                continue;
+            }
+            lock.unlock();
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:scratch offset:0 atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+            usleep(100);
+            lock.lock();
+        }
+    }
+    return nullptr;
+}
+
+static void bs_note_gpu_activity(BsMetalContext *ctx) {
+    if (!ctx->keepwarm_thread) return;
+    std::lock_guard<std::mutex> lock(ctx->keepwarm_lock);
+    double now_ms = bs_now_ms();
+    bool was_idle = now_ms >= ctx->keepwarm_until_ms;
+    ctx->keepwarm_until_ms = now_ms + 100.0;
+    if (was_idle) ctx->keepwarm_cv.notify_one();
+}
+
+static id<MTLCommandBuffer> bs_take_stream_wait_locked(BsStream &stream) {
+    id<MTLCommandBuffer> cb = stream.last_cmd_buf;
+    if (cb) {
+        stream.detached_wait_buf = cb;
+        stream.last_cmd_buf = nil;
+    }
+    return cb;
+}
+
+static void bs_flush_stream_locked(BsStream &stream) {
+    [stream.last_cmd_buf waitUntilCompleted];
+    // A sync waiting outside ctx->lock took this buffer; bs_free_slab must not munmap under it.
+    [stream.detached_wait_buf waitUntilCompleted];
+    stream.last_cmd_buf = nil;
+}
 
 static bool bs_find_buf_for_va(BsMetalContext *ctx, uint64_t va, id<MTLBuffer> __strong *out_buf, uint64_t *out_off) {
     for (const auto &kv : ctx->slabs) {
@@ -328,6 +400,12 @@ extern "C" BsMetalContext *bs_metal_context_create(void) {
         def_stream.queue = ctx->default_queue;
         def_stream.last_cmd_buf = nil;
         ctx->streams[0] = def_stream;
+        const char *keepwarm = getenv("BAMBUSCAN_GPU_KEEPWARM");
+        if (!keepwarm || strcmp(keepwarm, "0") != 0) {
+            if (pthread_create(&ctx->keepwarm_thread, nullptr, bs_gpu_keepwarm, ctx) != 0) {
+                ctx->keepwarm_thread = nullptr;
+            }
+        }
         return ctx;
     }
 }
@@ -335,11 +413,17 @@ extern "C" BsMetalContext *bs_metal_context_create(void) {
 extern "C" void bs_metal_context_destroy(BsMetalContext *ctx) {
     if (!ctx) return;
     @autoreleasepool {
+        if (ctx->keepwarm_thread) {
+            {
+                std::lock_guard<std::mutex> lock(ctx->keepwarm_lock);
+                ctx->keepwarm_stop = true;
+            }
+            ctx->keepwarm_cv.notify_one();
+            pthread_join(ctx->keepwarm_thread, nullptr);
+        }
         pthread_mutex_lock(&ctx->lock);
         for (auto &kv : ctx->streams) {
-            if (kv.second.last_cmd_buf) {
-                [kv.second.last_cmd_buf waitUntilCompleted];
-            }
+            bs_flush_stream_locked(kv.second);
         }
         for (auto &kv : ctx->slabs) {
             bs_free_slab(kv.second);
@@ -770,7 +854,8 @@ static bool bs_ensure_kernel_pso_locked(BsMetalContext *ctx, BsKernel &k) {
 
     bs_compile_unit_psos(ctx->device, mod.units[k.unit_idx], mod.vis_fns, unit_kerns, archive, archExisted != NO, false, hit, dirty, cerr);
     if (archive && dirty) {
-        [archive serializeToURL:binURL error:nil];
+        // Never pass error:nil here: Metal dereferences it when serialization fails (appending to an archive holding a visible function does).
+        [archive serializeToURL:binURL error:&err];
     }
     if (!mod.library && mod.units[k.unit_idx].library) {
         mod.library = mod.units[k.unit_idx].library;
@@ -1074,7 +1159,7 @@ static int bs_compile_module_metal(
         }
 
         if (archive && archiveDirty) {
-            [archive serializeToURL:binArchiveURL error:nil];
+            [archive serializeToURL:binArchiveURL error:&err];  // not nil, see bs_ensure_kernel_pso_locked
         }
     } else if (!vis_fns.empty() || !units.empty()) {
         hit = false;
@@ -1110,14 +1195,6 @@ static void bs_make_resp_hdr(const BsMsgHeader *req, BsMsgHeader *out, uint32_t 
     out->request_id = req ? req->request_id : 0;
     out->payload_size = payload_sz;
     out->flags = 0;
-}
-
-static void bs_flush_stream_locked(BsMetalContext *ctx, uint64_t stream_id) {
-    auto it = ctx->streams.find(stream_id);
-    if (it != ctx->streams.end() && it->second.last_cmd_buf) {
-        [it->second.last_cmd_buf waitUntilCompleted];
-        it->second.last_cmd_buf = nil;
-    }
 }
 
 extern "C" int bs_metal_handle_request(
@@ -1201,10 +1278,7 @@ extern "C" int bs_metal_handle_request(
                 return 0;
             }
             for (auto &skv : ctx->streams) {
-                if (skv.second.last_cmd_buf) {
-                    [skv.second.last_cmd_buf waitUntilCompleted];
-                    skv.second.last_cmd_buf = nil;
-                }
+                bs_flush_stream_locked(skv.second);
             }
             bs_free_slab(it->second);
             ctx->slabs.erase(it);
@@ -1357,7 +1431,12 @@ extern "C" int bs_metal_handle_request(
         if (cmd == BS_CMD_STREAM_CREATE) {
             BsStream st;
             st.stream_id = ctx->next_stream_id++;
-            st.queue = [ctx->device newCommandQueue];
+            if (ctx->free_stream_queues.empty()) {
+                st.queue = [ctx->device newCommandQueue];
+            } else {
+                st.queue = ctx->free_stream_queues.back();
+                ctx->free_stream_queues.pop_back();
+            }
             st.last_cmd_buf = nil;
             ctx->streams[st.stream_id] = st;
             BsStreamCreateResp *resp = (BsStreamCreateResp *)calloc(1, sizeof(BsStreamCreateResp));
@@ -1375,9 +1454,13 @@ extern "C" int bs_metal_handle_request(
                 return 0;
             }
             const BsStreamOpReq *req = (const BsStreamOpReq *)payload;
-            if (req->stream_id != 0) {
-                bs_flush_stream_locked(ctx, req->stream_id);
-                ctx->streams.erase(req->stream_id);
+            auto it = ctx->streams.find(req->stream_id);
+            if (req->stream_id != 0 && it != ctx->streams.end()) {
+                bs_flush_stream_locked(it->second);
+                if (it->second.queue && ctx->free_stream_queues.size() < 64) {
+                    ctx->free_stream_queues.push_back(it->second.queue);
+                }
+                ctx->streams.erase(it);
             }
             bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
             pthread_mutex_unlock(&ctx->lock);
@@ -1391,12 +1474,8 @@ extern "C" int bs_metal_handle_request(
                 return 0;
             }
             const BsStreamOpReq *req = (const BsStreamOpReq *)payload;
-            id<MTLCommandBuffer> waitBuf = nil;
             auto it = ctx->streams.find(req->stream_id);
-            if (it != ctx->streams.end()) {
-                waitBuf = it->second.last_cmd_buf;
-                it->second.last_cmd_buf = nil;
-            }
+            id<MTLCommandBuffer> waitBuf = (it != ctx->streams.end()) ? bs_take_stream_wait_locked(it->second) : nil;
             pthread_mutex_unlock(&ctx->lock);
             if (waitBuf) [waitBuf waitUntilCompleted];
             bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
@@ -1406,10 +1485,8 @@ extern "C" int bs_metal_handle_request(
         if (cmd == BS_CMD_DEVICE_SYNC) {
             std::vector<id<MTLCommandBuffer>> waitBufs;
             for (auto &kv : ctx->streams) {
-                if (kv.second.last_cmd_buf) {
-                    waitBufs.push_back(kv.second.last_cmd_buf);
-                    kv.second.last_cmd_buf = nil;
-                }
+                id<MTLCommandBuffer> cb = bs_take_stream_wait_locked(kv.second);
+                if (cb) waitBufs.push_back(cb);
             }
             pthread_mutex_unlock(&ctx->lock);
             for (id<MTLCommandBuffer> b : waitBufs) {
@@ -1762,10 +1839,11 @@ extern "C" int bs_metal_handle_request(
                 return 0;
             }
             [cb commit];
+            bs_note_gpu_activity(ctx);
             sit->second.last_cmd_buf = cb;
             bool sync_after = (bh->sync_after != 0);
             if (sync_after) {
-                sit->second.last_cmd_buf = nil;
+                bs_take_stream_wait_locked(sit->second);
             }
             pthread_mutex_unlock(&ctx->lock);
             if (sync_after) {
