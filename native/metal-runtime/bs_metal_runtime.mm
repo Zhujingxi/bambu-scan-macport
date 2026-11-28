@@ -153,6 +153,12 @@ struct BsModule {
     std::vector<uint64_t>            kernel_handles;
 };
 
+struct BsPrecompiledModule {
+    id<MTLBuffer>                      const_buf;
+    std::unordered_map<std::string, BsSymbol> symbols;
+    std::vector<BsKernel>              kernels;
+};
+
 struct BsStream {
     uint64_t              stream_id;
     id<MTLCommandQueue>   queue;
@@ -207,6 +213,8 @@ struct BsMetalContext {
     std::unordered_map<uint64_t, BsSlab>      slabs;
     std::unordered_map<uint64_t, BsModule>    modules;
     std::unordered_map<uint64_t, BsKernel>    kernels;
+    std::unordered_map<std::string, BsPrecompiledModule> precompiled_modules;
+    bool                                      precompiled_only = false;
     std::unordered_map<uint64_t, BsStream>    streams;
     std::vector<id<MTLCommandQueue>>           free_stream_queues;
     std::unordered_map<uint64_t, BsEvent>     events;
@@ -811,6 +819,7 @@ static void bs_compile_unit_psos(
 
 static bool bs_ensure_kernel_pso_locked(BsMetalContext *ctx, BsKernel &k) {
     if (k.pso) return true;
+    if (ctx->precompiled_only) return false;
     auto mit = ctx->modules.find(k.module_id);
     if (mit == ctx->modules.end()) return false;
     BsModule &mod = mit->second;
@@ -863,6 +872,10 @@ static bool bs_ensure_kernel_pso_locked(BsMetalContext *ctx, BsKernel &k) {
     return k.pso != nil;
 }
 
+static std::string bs_ptx_cache_key(BsMetalContext *ctx, const char *ptx, size_t len) {
+    return bs_sha256_hex((const uint8_t *)ptx, len, ctx->device.name.UTF8String, "bs-ptx2msl-v8");
+}
+
 static int bs_compile_module_metal(
     BsMetalContext *ctx,
     const char     *ptx_src,
@@ -904,7 +917,7 @@ static int bs_compile_module_metal(
                                                attributes:nil
                                                     error:nil];
 
-    std::string hash = bs_sha256_hex((const uint8_t *)ptx_src, ptx_len, ctx->device.name.UTF8String, "bs-ptx2msl-v8");
+    std::string hash = bs_ptx_cache_key(ctx, ptx_src, ptx_len);
     NSString *mslCachePath = [cacheDir stringByAppendingPathComponent:
         [NSString stringWithFormat:@"%s.msl", hash.c_str()]];
     NSString *binArchivePath = [cacheDir stringByAppendingPathComponent:
@@ -924,7 +937,12 @@ static int bs_compile_module_metal(
     if (constSize > 0) {
         uint64_t allocSz = bs_align_up_64(constSize, 16);
         constBuf = [ctx->device newBufferWithLength:(NSUInteger)allocSz options:MTLResourceStorageModeShared];
-        if (constBuf && ptx_res->module_data_init) {
+        if (!constBuf) {
+            if (out_diag) *out_diag = "could not allocate module data";
+            ptx2msl_free_result(ptx_res);
+            return BS_ERR_OUT_OF_MEMORY;
+        }
+        if (ptx_res->module_data_init) {
             memcpy(constBuf.contents, ptx_res->module_data_init, (size_t)constSize);
         }
     }
@@ -1186,6 +1204,67 @@ static int bs_compile_module_metal(
     return BS_OK;
 }
 
+static int bs_precompile_module_locked(BsMetalContext *ctx, const std::string &ptx) {
+    std::string key = bs_ptx_cache_key(ctx, ptx.data(), ptx.size());
+    if (ctx->precompiled_modules.count(key)) return BS_OK;
+    if (ctx->precompiled_only) return BS_ERR_NOT_SUPPORTED;
+
+    BsModule mod;
+    std::vector<BsKernel> kernels;
+    std::string diag;
+    int rc = bs_compile_module_metal(ctx, ptx.c_str(), ptx.size(), 0, false, true,
+                                     &mod, &kernels, &diag, nullptr, nullptr, nullptr, nullptr);
+    if (rc == BS_OK && std::any_of(kernels.begin(), kernels.end(), [](const BsKernel &kernel) {
+        return !kernel.pso || !kernel.compile_ok;
+    })) {
+        rc = BS_ERR_COMPILE_FAILED;
+    }
+    if (rc != BS_OK) {
+        fprintf(stderr, "CUDA precompile failed for %s (status %d): %s\n", key.c_str(), rc, diag.c_str());
+        return rc;
+    }
+
+    ctx->precompiled_modules.emplace(std::move(key),
+        BsPrecompiledModule{mod.const_buf, std::move(mod.symbols), std::move(kernels)});
+    return BS_OK;
+}
+
+static int bs_load_precompiled_module_locked(
+    BsMetalContext *ctx, const std::string &ptx, uint64_t id, BsModule &mod,
+    std::vector<BsKernel> &kernels, std::string &diag
+) {
+    std::string key = bs_ptx_cache_key(ctx, ptx.data(), ptx.size());
+    auto found = ctx->precompiled_modules.find(key);
+    if (found == ctx->precompiled_modules.end()) {
+        diag = "no precompiled CUDA module for " + key;
+        fprintf(stderr, "%s\n", diag.c_str());
+        return BS_ERR_NOT_FOUND;
+    }
+
+    const BsPrecompiledModule &prepared = found->second;
+    mod = {};
+    mod.module_id = id;
+    if (prepared.const_buf) {
+        mod.const_buf = [ctx->device newBufferWithBytes:prepared.const_buf.contents
+                                                length:prepared.const_buf.length
+                                               options:MTLResourceStorageModeShared];
+        if (!mod.const_buf) {
+            diag = "could not allocate module data";
+            return BS_ERR_OUT_OF_MEMORY;
+        }
+        mod.const_gpu_va = mod.const_buf.gpuAddress;
+        mod.const_size_bytes = mod.const_buf.length;
+    }
+    mod.symbols = prepared.symbols;
+    kernels = prepared.kernels;
+    for (auto &kernel : kernels) {
+        kernel.module_id = id;
+        kernel.handle = ctx->next_kernel_handle++;
+        mod.kernel_handles.push_back(kernel.handle);
+    }
+    return BS_OK;
+}
+
 static void bs_make_resp_hdr(const BsMsgHeader *req, BsMsgHeader *out, uint32_t status, uint32_t payload_sz) {
     memset(out, 0, sizeof(*out));
     out->magic = BAMBUSCAN_PROTOCOL_MAGIC;
@@ -1287,6 +1366,25 @@ extern "C" int bs_metal_handle_request(
             return 0;
         }
 
+        if (cmd == BS_CMD_PRECOMPILE_MODULE) {
+            int rc = BS_ERR_INVALID_ARGUMENT;
+            if (payload_len && !memchr(payload, '\0', payload_len)) {
+                rc = bs_precompile_module_locked(ctx, std::string((const char *)payload, payload_len));
+            }
+            bs_make_resp_hdr(hdr, out_hdr, rc, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_FINISH_PRECOMPILE) {
+            bool ready = !payload_len && !ctx->precompiled_modules.empty() &&
+                         (ctx->precompiled_only || ctx->modules.empty());
+            if (ready) ctx->precompiled_only = true;
+            bs_make_resp_hdr(hdr, out_hdr, ready ? BS_OK : BS_ERR_INVALID_ARGUMENT, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
         if (cmd == BS_CMD_REGISTER_MODULE) {
             if (payload_len < sizeof(BsRegisterModuleReq)) {
                 bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
@@ -1323,9 +1421,11 @@ extern "C" int bs_metal_handle_request(
             BsModule mod;
             std::vector<BsKernel> kerns;
             std::string diag;
-            int rc = bs_compile_module_metal(
-                ctx, ptx_copy.c_str(), ptx_copy.size(), req->module_id, false, false,
-                &mod, &kerns, &diag, nullptr, nullptr, nullptr, nullptr);
+            int rc = ctx->precompiled_only
+                ? bs_load_precompiled_module_locked(ctx, ptx_copy, req->module_id, mod, kerns, diag)
+                : bs_compile_module_metal(
+                    ctx, ptx_copy.c_str(), ptx_copy.size(), req->module_id, false, false,
+                    &mod, &kerns, &diag, nullptr, nullptr, nullptr, nullptr);
             if (rc != BS_OK) {
                 uint32_t dlen = (uint32_t)(diag.size() + 1);
                 uint8_t *rbuf = (uint8_t *)calloc(1, sizeof(BsRegisterModuleResp) + dlen);

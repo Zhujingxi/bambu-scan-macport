@@ -42,4 +42,12 @@ export WINEDLLPATH="$ROOT/build/wine-plugins"
 export WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree=d;mshtml=d;cudart64_12=b;gpu_info=b"
 export WINEDEBUG="${WINEDEBUG:--all}"
 
-"$WINE_BIN" "$ROOT/build/tests/cudart_test.exe" | tr -d '\r'
+if [[ "${1:-}" == "--precompiled" ]]; then
+    export BAMBUSCAN_REQUIRE_PRECOMPILED=1
+    mkdir -p "$TMP_WINE_DIR/ptx/harness"
+    "$WINE_BIN" "$ROOT/build/tests/cudart_test.exe" --dump-ptx | tr -d '\r' > "$TMP_WINE_DIR/ptx/harness/test.ptx"
+    "$ROOT/build/metal-runtime/bambuscan-ptx-compile" \
+        --ptx-dir "$TMP_WINE_DIR/ptx" --engine-socket "$SOCK"
+fi
+
+"$WINE_BIN" "$ROOT/build/tests/cudart_test.exe" "$@" | tr -d '\r'
