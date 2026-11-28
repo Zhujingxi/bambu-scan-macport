@@ -1,0 +1,7 @@
+LIBRARY gpu_info.dll
+EXPORTS
+    "??4GpuInfo@ssi@@QEAAAEAV01@$$QEAV01@@Z"=bs_gpu_info_move_assign @1
+    "??4GpuInfo@ssi@@QEAAAEAV01@AEBV01@@Z"=bs_gpu_info_copy_assign @2
+    "?GetAbailableSharedGpuMemory@GpuInfo@ssi@@SAMXZ"=bs_gpu_info_get_available_shared_gpu_memory @3
+    "?GetSharedGpuMemory@GpuInfo@ssi@@SAMXZ"=bs_gpu_info_get_shared_gpu_memory @4
+    "?IsSharedGpuMemoryEnough@GpuInfo@ssi@@SA_NAEBM@Z"=bs_gpu_info_is_shared_gpu_memory_enough @5
