@@ -575,6 +575,8 @@ static void parse_kernel_params_from_ptx(const char *ptx, KernelRec *k) {
 
 /* ---- Unixlib Operation Implementations ---- */
 
+static void reset_arrays_locked(void);
+
 static int unix_init(void *args) {
     CudartInitArgs *a = (CudartInitArgs *)args;
     pthread_mutex_lock(&g_lock);
@@ -585,7 +587,7 @@ static int unix_init(void *args) {
         a->max_threadgroup_mem = g_init_resp.max_threadgroup_mem_bytes;
         a->max_threads_per_block = g_init_resp.max_threads_per_threadgroup;
         a->simd_width = g_init_resp.simd_width ? g_init_resp.simd_width : 32;
-        a->mp_count = 40; /* Apple M5 Max GPU cores */
+        a->mp_count = g_init_resp.gpu_core_count ? g_init_resp.gpu_core_count : 10u;
         a->supports_metal3 = g_init_resp.supports_metal3;
         snprintf(a->device_name, sizeof(a->device_name), "%s", g_init_resp.device_name);
     }
@@ -598,6 +600,7 @@ static int unix_shutdown(void *args) {
     (void)args;
     pthread_mutex_lock(&g_lock);
     flush_all_streams_locked(1);
+    reset_arrays_locked();
     for (size_t i = 0; i < g_slab_count; ++i) {
         SlabInfo *s = &g_slabs[i];
         if (s->cpu_base) {
@@ -619,18 +622,15 @@ static int unix_shutdown(void *args) {
     return 0;
 }
 
-static int unix_alloc(void *args) {
-    CudartAllocArgs *a = (CudartAllocArgs *)args;
-    pthread_mutex_lock(&g_lock);
+static int alloc_mem_locked(uint64_t size, uint64_t *out_cpu, uint64_t *out_gpu) {
     int err = ensure_engine_ready_locked();
     if (err != BS_CUDA_SUCCESS) {
-        a->cuda_err = err;
-        a->ptr = 0;
-        pthread_mutex_unlock(&g_lock);
-        return 0;
+        if (out_cpu) *out_cpu = 0;
+        if (out_gpu) *out_gpu = 0;
+        return err;
     }
 
-    uint64_t sz = a->size_bytes ? align_up_u64(a->size_bytes, ALLOC_ALIGN) : ALLOC_ALIGN;
+    uint64_t sz = size ? align_up_u64(size, ALLOC_ALIGN) : ALLOC_ALIGN;
     int dedicated = (sz > (DEFAULT_ARENA_SLAB_BYTES / 2ull));
     size_t found_slab = (size_t)-1;
     uint64_t found_off = 0;
@@ -659,10 +659,9 @@ static int unix_alloc(void *args) {
     if (found_slab == (size_t)-1) {
         err = alloc_new_slab_locked(sz, dedicated, &found_slab);
         if (err != BS_CUDA_SUCCESS) {
-            a->cuda_err = err;
-            a->ptr = 0;
-            pthread_mutex_unlock(&g_lock);
-            return 0;
+            if (out_cpu) *out_cpu = 0;
+            if (out_gpu) *out_gpu = 0;
+            return err;
         }
         SlabInfo *s = &g_slabs[found_slab];
         found_off = s->frees[0].off;
@@ -684,8 +683,31 @@ static int unix_alloc(void *args) {
         g_alloc_cap = nc;
     }
     g_allocs[g_alloc_count++] = (AllocRec){ cpu_ptr, gpu_va, sz, found_slab, found_off };
+    if (out_cpu) *out_cpu = cpu_ptr;
+    if (out_gpu) *out_gpu = gpu_va;
+    return BS_CUDA_SUCCESS;
+}
+
+static int free_mem_locked(uint64_t ptr) {
+    if (!ptr) return BS_CUDA_SUCCESS;
+    flush_all_streams_locked(1);
+    for (size_t i = 0; i < g_alloc_count; ++i) {
+        if (g_allocs[i].cpu_ptr == ptr || g_allocs[i].gpu_va == ptr) {
+            SlabInfo *s = &g_slabs[g_allocs[i].slab_idx];
+            slab_add_free_range(s, g_allocs[i].off, g_allocs[i].size_bytes);
+            g_allocs[i] = g_allocs[--g_alloc_count];
+            return BS_CUDA_SUCCESS;
+        }
+    }
+    return BS_CUDA_ERROR_INVALID_VALUE;
+}
+
+static int unix_alloc(void *args) {
+    CudartAllocArgs *a = (CudartAllocArgs *)args;
+    pthread_mutex_lock(&g_lock);
+    uint64_t cpu_ptr = 0;
+    a->cuda_err = alloc_mem_locked(a->size_bytes, &cpu_ptr, NULL);
     a->ptr = cpu_ptr;
-    a->cuda_err = BS_CUDA_SUCCESS;
     pthread_mutex_unlock(&g_lock);
     return 0;
 }
@@ -694,18 +716,7 @@ static int unix_free(void *args) {
     CudartFreeArgs *a = (CudartFreeArgs *)args;
     if (!a->ptr) { a->cuda_err = BS_CUDA_SUCCESS; return 0; }
     pthread_mutex_lock(&g_lock);
-    flush_all_streams_locked(1);
-    for (size_t i = 0; i < g_alloc_count; ++i) {
-        if (g_allocs[i].cpu_ptr == a->ptr || g_allocs[i].gpu_va == a->ptr) {
-            SlabInfo *s = &g_slabs[g_allocs[i].slab_idx];
-            slab_add_free_range(s, g_allocs[i].off, g_allocs[i].size_bytes);
-            g_allocs[i] = g_allocs[--g_alloc_count];
-            a->cuda_err = BS_CUDA_SUCCESS;
-            pthread_mutex_unlock(&g_lock);
-            return 0;
-        }
-    }
-    a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE;
+    a->cuda_err = free_mem_locked(a->ptr);
     pthread_mutex_unlock(&g_lock);
     return 0;
 }
@@ -1447,8 +1458,9 @@ static int unix_device_reset(void *args) {
 
 typedef struct ArrayRec {
     uint64_t array_handle;
-    uint64_t array_id;
+    uint64_t cpu_ptr;
     uint64_t gpu_va;
+    uint64_t size_bytes;
     uint32_t width;
     uint32_t height;
     uint32_t depth;
@@ -1460,6 +1472,15 @@ typedef struct ArrayRec {
 
 static ArrayRec *g_arrays = NULL;
 static size_t g_arr_count = 0, g_arr_cap = 0;
+static uint64_t g_next_array_handle = 1;
+
+static void reset_arrays_locked(void) {
+    free(g_arrays);
+    g_arrays = NULL;
+    g_arr_count = 0;
+    g_arr_cap = 0;
+    g_next_array_handle = 1;
+}
 
 static ArrayRec *find_array(uint64_t handle) {
     for (size_t i = 0; i < g_arr_count; ++i) {
@@ -1471,48 +1492,47 @@ static ArrayRec *find_array(uint64_t handle) {
 static int unix_array_alloc(void *args) {
     CudartArrayAllocArgs *a = (CudartArrayAllocArgs *)args;
     pthread_mutex_lock(&g_lock);
-    int err = ensure_engine_ready_locked();
-    if (err != BS_CUDA_SUCCESS) { a->cuda_err = err; pthread_mutex_unlock(&g_lock); return 0; }
-    uint32_t req[8] = {
-        a->width ? a->width : 1u,
-        a->height ? a->height : 1u,
-        a->depth ? a->depth : 1u,
-        a->elem_bytes ? a->elem_bytes : 4u,
-        a->channels ? a->channels : 1u,
-        a->format_kind,
-        a->flags,
-        0u
-    };
-    uint32_t st = BS_ERR_IO;
-    void *resp = NULL;
-    uint32_t rlen = 0;
-    if (bs_ipc_call(&g_ipc, BS_CMD_ARRAY_ALLOC, req, sizeof(req), &st, &resp, &rlen, NULL) == 0 &&
-        st == BS_OK && resp && rlen >= 16) {
-        uint64_t ids[2] = {0, 0};
-        memcpy(ids, resp, 16);
-        if (g_arr_count == g_arr_cap) {
-            size_t nc = g_arr_cap ? g_arr_cap * 2 : 16;
-            g_arrays = (ArrayRec *)realloc(g_arrays, nc * sizeof(ArrayRec));
-            g_arr_cap = nc;
-        }
-        ArrayRec ar;
-        ar.array_handle = ids[0];
-        ar.array_id = ids[0];
-        ar.gpu_va = ids[1];
-        ar.width = req[0];
-        ar.height = req[1];
-        ar.depth = req[2];
-        ar.elem_bytes = req[3];
-        ar.pitch = req[0] * req[3];
-        ar.channels = req[4];
-        ar.format_kind = req[5];
-        g_arrays[g_arr_count++] = ar;
-        a->array_handle = ar.array_handle;
-        a->cuda_err = BS_CUDA_SUCCESS;
-    } else {
-        a->cuda_err = BS_CUDA_ERROR_MEMORY_ALLOCATION;
+    uint32_t w = a->width ? a->width : 1u;
+    uint32_t h = a->height ? a->height : 1u;
+    uint32_t d = a->depth ? a->depth : 1u;
+    uint32_t eb = a->elem_bytes ? a->elem_bytes : 4u;
+    uint32_t ch = a->channels ? a->channels : 1u;
+    uint32_t pitch = w * eb;
+    uint64_t total_bytes = (uint64_t)pitch * h * d;
+    if (total_bytes < eb) total_bytes = eb;
+
+    uint64_t cpu_ptr = 0, gpu_va = 0;
+    int err = alloc_mem_locked(total_bytes, &cpu_ptr, &gpu_va);
+    if (err != BS_CUDA_SUCCESS) {
+        a->array_handle = 0;
+        a->cuda_err = err;
+        pthread_mutex_unlock(&g_lock);
+        return 0;
     }
-    free(resp);
+    memset((void *)(uintptr_t)cpu_ptr, 0, (size_t)total_bytes);
+
+    if (g_arr_count == g_arr_cap) {
+        size_t nc = g_arr_cap ? g_arr_cap * 2 : 16;
+        g_arrays = (ArrayRec *)realloc(g_arrays, nc * sizeof(ArrayRec));
+        g_arr_cap = nc;
+    }
+    ArrayRec ar;
+    memset(&ar, 0, sizeof(ar));
+    ar.array_handle = g_next_array_handle++;
+    ar.cpu_ptr = cpu_ptr;
+    ar.gpu_va = gpu_va;
+    ar.size_bytes = total_bytes;
+    ar.width = w;
+    ar.height = h;
+    ar.depth = d;
+    ar.pitch = pitch;
+    ar.elem_bytes = eb;
+    ar.channels = ch;
+    ar.format_kind = a->format_kind;
+    g_arrays[g_arr_count++] = ar;
+
+    a->array_handle = ar.array_handle;
+    a->cuda_err = BS_CUDA_SUCCESS;
     pthread_mutex_unlock(&g_lock);
     return 0;
 }
@@ -1520,10 +1540,10 @@ static int unix_array_alloc(void *args) {
 static int unix_array_free(void *args) {
     CudartArrayFreeArgs *a = (CudartArrayFreeArgs *)args;
     pthread_mutex_lock(&g_lock);
+    flush_all_streams_locked(1);
     for (size_t i = 0; i < g_arr_count; ++i) {
         if (g_arrays[i].array_handle == a->array_handle) {
-            uint64_t aid = g_arrays[i].array_id;
-            bs_ipc_call(&g_ipc, BS_CMD_ARRAY_FREE, &aid, 8, NULL, NULL, NULL, NULL);
+            free_mem_locked(g_arrays[i].cpu_ptr);
             g_arrays[i] = g_arrays[--g_arr_count];
             break;
         }
@@ -1539,17 +1559,21 @@ static int unix_memcpy_to_array(void *args) {
     flush_all_streams_locked(1);
     ArrayRec *ar = find_array(a->dst_array);
     if (!ar) { a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE; pthread_mutex_unlock(&g_lock); return 0; }
-    size_t sz = (size_t)a->width_bytes;
-    uint8_t *buf = (uint8_t *)malloc(16 + sz);
+    uint64_t sz = a->width_bytes;
+    uint64_t pitch = ar->pitch ? (uint64_t)ar->pitch : 1ull;
+    if (a->h_offset > ar->size_bytes / pitch ||
+        a->w_offset > ar->size_bytes - a->h_offset * pitch ||
+        sz > ar->size_bytes - (a->h_offset * pitch + a->w_offset)) {
+        a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE;
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
     uint64_t off = a->h_offset * ar->pitch + a->w_offset;
-    memcpy(buf, &ar->array_id, 8);
-    memcpy(buf + 8, &off, 8);
-    const void *scpu = (const void *)(uintptr_t)ptr_to_cpu_ptr(a->src_ptr, NULL);
-    memcpy(buf + 16, scpu, sz);
-    uint32_t st = BS_ERR_IO;
-    bs_ipc_call(&g_ipc, BS_CMD_ARRAY_UPLOAD, buf, (uint32_t)(16 + sz), &st, NULL, NULL, NULL);
-    free(buf);
-    a->cuda_err = map_bs_err(st);
+    if (sz > 0) {
+        const void *scpu = (const void *)(uintptr_t)ptr_to_cpu_ptr(a->src_ptr, NULL);
+        memmove((uint8_t *)(uintptr_t)ar->cpu_ptr + off, scpu, (size_t)sz);
+    }
+    a->cuda_err = BS_CUDA_SUCCESS;
     pthread_mutex_unlock(&g_lock);
     return 0;
 }
@@ -1560,20 +1584,53 @@ static int unix_memcpy_2d_array(void *args) {
     flush_all_streams_locked(1);
     ArrayRec *ar = find_array(a->dst_array);
     if (!ar) { a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE; pthread_mutex_unlock(&g_lock); return 0; }
-    uint64_t rows = a->height ? a->height : 1;
-    size_t row_sz = (size_t)a->width_bytes;
-    uint8_t *buf = (uint8_t *)malloc(16 + row_sz * rows);
+    if (a->width_bytes == 0 || a->height == 0) {
+        a->cuda_err = BS_CUDA_SUCCESS;
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    uint64_t rows = a->height;
+    uint64_t row_sz = a->width_bytes;
+    uint64_t pitch = ar->pitch ? (uint64_t)ar->pitch : 1ull;
+    uint64_t last_row = a->h_offset + rows - 1;
+    if (last_row < a->h_offset ||
+        last_row > ar->size_bytes / pitch ||
+        a->w_offset > ar->size_bytes - last_row * pitch ||
+        row_sz > ar->size_bytes - (last_row * pitch + a->w_offset)) {
+        a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE;
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
     const uint8_t *scpu = (const uint8_t *)(uintptr_t)ptr_to_cpu_ptr(a->src_ptr, NULL);
     uint64_t base_off = a->h_offset * ar->pitch + a->w_offset;
-    memcpy(buf, &ar->array_id, 8);
-    memcpy(buf + 8, &base_off, 8);
+    uint8_t *dcpu = (uint8_t *)(uintptr_t)ar->cpu_ptr + base_off;
     for (uint64_t r = 0; r < rows; ++r) {
-        memcpy(buf + 16 + r * ar->pitch, scpu + r * a->spitch, row_sz);
+        memmove(dcpu + r * ar->pitch, scpu + r * a->spitch, (size_t)row_sz);
     }
-    uint32_t st = BS_ERR_IO;
-    bs_ipc_call(&g_ipc, BS_CMD_ARRAY_UPLOAD, buf, (uint32_t)(16 + row_sz + (rows - 1) * ar->pitch), &st, NULL, NULL, NULL);
-    free(buf);
-    a->cuda_err = map_bs_err(st);
+    a->cuda_err = BS_CUDA_SUCCESS;
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+static int unix_array_get_info(void *args) {
+    CudartArrayInfoArgs *a = (CudartArrayInfoArgs *)args;
+    pthread_mutex_lock(&g_lock);
+    ArrayRec *ar = find_array(a->array_handle);
+    if (!ar) {
+        a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE;
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    a->cpu_ptr = ar->cpu_ptr;
+    a->gpu_va = ar->gpu_va;
+    a->width = ar->width;
+    a->height = ar->height;
+    a->depth = ar->depth;
+    a->pitch = ar->pitch;
+    a->elem_bytes = ar->elem_bytes;
+    a->channels = ar->channels;
+    a->format_kind = ar->format_kind;
+    a->cuda_err = BS_CUDA_SUCCESS;
     pthread_mutex_unlock(&g_lock);
     return 0;
 }
@@ -1731,4 +1788,5 @@ const unixlib_entry_t __wine_unix_call_funcs[] = {
     [CUDART_UNIX_HOST_UNREGISTER]   = unix_host_unregister,
     [CUDART_UNIX_HOST_GET_DEVPTR]   = unix_host_get_devptr,
     [CUDART_UNIX_DEVICE_WAIT_PTR_CHECK] = unix_device_sync,
+    [CUDART_UNIX_ARRAY_GET_INFO]    = unix_array_get_info,
 };

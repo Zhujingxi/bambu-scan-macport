@@ -2,14 +2,23 @@ import AppKit
 import Foundation
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var setupWindowController: InstallerSetupWindowController?
     private var statusItem: NSStatusItem?
+    private var appLocationMenuItem: NSMenuItem?
+    private var statusLocationMenuItem: NSMenuItem?
     private var isResettingAndQuitting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleLocationAuthChanged),
+            name: .bambuScanLocationAuthChanged,
+            object: nil
+        )
         buildMenus()
         buildStatusMenuBarItem()
+        LocationPermissionController.shared.requestIfNeeded()
         startWorkflow()
     }
 
@@ -107,8 +116,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(appMenuItem)
 
         let appMenu = NSMenu(title: "Bambu Scan")
+        appMenu.delegate = self
         appMenu.addItem(withTitle: "Open Shared Exports Folder (D:\\)", action: #selector(openSharedExportsFolder), keyEquivalent: "d")
         appMenu.addItem(withTitle: "Open Logs Folder", action: #selector(openLogsFolder), keyEquivalent: "l")
+        appMenu.addItem(NSMenuItem.separator())
+        let locationItem = appMenu.addItem(withTitle: locationMenuTitle(), action: #selector(manageLocationPermission), keyEquivalent: "")
+        locationItem.target = self
+        appLocationMenuItem = locationItem
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Clear Metal Shader Cache", action: #selector(clearMetalShaderCache), keyEquivalent: "")
         appMenu.addItem(withTitle: "Reset / Remove App Data...", action: #selector(resetAppData), keyEquivalent: "")
@@ -127,8 +141,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
+        menu.delegate = self
         menu.addItem(withTitle: "Open Shared Exports Folder (D:\\)", action: #selector(openSharedExportsFolder), keyEquivalent: "")
         menu.addItem(withTitle: "Open Logs Folder", action: #selector(openLogsFolder), keyEquivalent: "")
+        menu.addItem(NSMenuItem.separator())
+        let locationItem = menu.addItem(withTitle: locationMenuTitle(), action: #selector(manageLocationPermission), keyEquivalent: "")
+        locationItem.target = self
+        statusLocationMenuItem = locationItem
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "Clear Metal Shader Cache", action: #selector(clearMetalShaderCache), keyEquivalent: "")
         menu.addItem(withTitle: "Reset / Remove App Data...", action: #selector(resetAppData), keyEquivalent: "")
@@ -136,6 +155,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Quit Bambu Scan", action: #selector(quitBambuScan), keyEquivalent: "")
         item.menu = menu
         statusItem = item
+    }
+
+    private func locationMenuTitle() -> String {
+        if LocationPermissionController.shared.isAuthorized {
+            return "Wi-Fi Location: Authorized"
+        }
+        return "Wi-Fi Location: Grant Access..."
+    }
+
+    private func updateLocationMenuItems() {
+        let title = locationMenuTitle()
+        appLocationMenuItem?.title = title
+        statusLocationMenuItem?.title = title
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        updateLocationMenuItems()
+    }
+
+    @objc private func handleLocationAuthChanged() {
+        updateLocationMenuItems()
+    }
+
+    @objc private func manageLocationPermission() {
+        LocationPermissionController.shared.requestOrOpenSettings()
     }
 
     @objc private func openSharedExportsFolder() {

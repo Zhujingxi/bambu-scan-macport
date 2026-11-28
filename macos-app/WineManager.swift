@@ -1,11 +1,18 @@
 import Darwin
 import Foundation
 
+@_silgen_name("bs_wlan_server_start")
+private func bs_wlan_server_start(_ path: UnsafePointer<CChar>) -> Int32
+
+@_silgen_name("bs_wlan_server_stop")
+private func bs_wlan_server_stop()
+
 enum WineManagerError: LocalizedError {
     case appNotInstalled(String)
     case wineMissing(String)
     case engineMissing(String)
     case engineFailedToStart(String)
+    case wlanServerFailedToStart(String)
     case wineBootFailed(Int32, String)
     case registrySetupFailed(Int32, String)
     case launchFailed(String)
@@ -20,6 +27,8 @@ enum WineManagerError: LocalizedError {
             return "Native Metal engine (bambuscan-engine) not found: \(msg)"
         case .engineFailedToStart(let msg):
             return "Native Metal engine failed to become ready: \(msg)"
+        case .wlanServerFailedToStart(let msg):
+            return "In-process CoreWLAN server failed to start: \(msg)"
         case .wineBootFailed(let code, let log):
             return "wineboot -u failed with exit code \(code). Log: \(log)"
         case .registrySetupFailed(let code, let log):
@@ -46,7 +55,7 @@ final class WineManager: @unchecked Sendable {
         env["WINEPREFIX"] = paths.winePrefixDir.path
         env["WINEARCH"] = "win64"
         env["WINEDLLOVERRIDES"] = dllOverrides
-            ?? "winemenubuilder.exe=d;mscoree=d;mshtml=d;cudart64_12=b;rc_super_resolution=b;wlanapi=b;nvinfer_10=b;gpu_info=b;vcruntime140_threads=b;opengl32=n,b"
+            ?? "winemenubuilder.exe=d;mscoree=d;mshtml=d;cudart64_12=b;rc_super_resolution=b;wlanapi=b;nvinfer_10=b;gpu_info=b;vcruntime140_threads=b;vcomp140=n,b;opengl32=n,b"
         if let customDebug = env["BAMBUSCAN_WINEDEBUG"], !customDebug.isEmpty {
             env["WINEDEBUG"] = customDebug
         } else {
@@ -55,9 +64,11 @@ final class WineManager: @unchecked Sendable {
         env["DXMT_ENABLE_NVEXT"] = "0"
         env["MTL_SHADER_VALIDATION"] = "0"
         env["BAMBUSCAN_ENGINE_SOCK"] = paths.engineSocketPath
+        env["BAMBUSCAN_WLAN_SOCK"] = paths.wlanSocketPath
         env["BAMBUSCAN_SR_MODE"] = "metal"
         env["BAMBUSCAN_METAL_CACHE"] = paths.metalCacheDir.path
         env["BAMBUSCAN_WLAN_PROFILES"] = paths.wlanProfilesDir.path
+        env["BAMBUSCAN_WLAN_PROFILES_DIR"] = paths.wlanProfilesDir.path
         if let engineURL = paths.bundledEngineURL() {
             env["BAMBUSCAN_ENGINE_BIN"] = engineURL.path
         }
@@ -228,6 +239,8 @@ final class WineManager: @unchecked Sendable {
         var env = ProcessInfo.processInfo.environment
         env["BAMBUSCAN_ENGINE_SOCK"] = paths.engineSocketPath
         env["BAMBUSCAN_METAL_CACHE"] = paths.metalCacheDir.path
+        env["BAMBUSCAN_WLAN_PROFILES"] = paths.wlanProfilesDir.path
+        env["BAMBUSCAN_WLAN_PROFILES_DIR"] = paths.wlanProfilesDir.path
         env["MTL_SHADER_VALIDATION"] = "0"
         proc.environment = env
         proc.standardOutput = logHandle
@@ -253,6 +266,30 @@ final class WineManager: @unchecked Sendable {
         }
 
         throw WineManagerError.engineFailedToStart("Timed out waiting for \(paths.engineSocketPath)")
+    }
+
+    /// Starts the in-process CoreWLAN AF_UNIX server on `Run/wlan.sock` so Location Services TCC applies to Bambu Scan.app.
+    func startWlanServerIfNeeded() throws {
+        try paths.ensureBaseDirectories()
+        setenv("BAMBUSCAN_WLAN_PROFILES", paths.wlanProfilesDir.path, 1)
+        setenv("BAMBUSCAN_WLAN_PROFILES_DIR", paths.wlanProfilesDir.path, 1)
+
+        if pingEngineSocket(path: paths.wlanSocketPath) {
+            return
+        }
+
+        let rc = paths.wlanSocketPath.withCString { bs_wlan_server_start($0) }
+        guard rc == 0 else {
+            let errCode = errno
+            throw WineManagerError.wlanServerFailedToStart(
+                "bs_wlan_server_start(\(paths.wlanSocketPath)) failed (rc=\(rc), errno=\(errCode))"
+            )
+        }
+        guard pingEngineSocket(path: paths.wlanSocketPath) else {
+            throw WineManagerError.wlanServerFailedToStart(
+                "Server started but ping check failed at \(paths.wlanSocketPath)"
+            )
+        }
     }
 
     /// Pre-warms Metal shader cache if `bambuscan-ptx-compile` is present and cache has no `.binarchive` yet.
@@ -310,6 +347,7 @@ final class WineManager: @unchecked Sendable {
         }
 
         try startEngineIfNeeded()
+        try startWlanServerIfNeeded()
         try preparePrefix()
         try installBundledMesa()
         prewarmShaderCacheIfNeeded()
@@ -372,6 +410,10 @@ final class WineManager: @unchecked Sendable {
             throw WineManagerError.engineMissing("bambuscan-engine binary not found")
         }
 
+        try startWlanServerIfNeeded()
+        let (ifaceCount, bsdName, locAuth) = try queryWlanEnumInterfaces(socketPath: paths.wlanSocketPath)
+        report.append("WlanServer: ready at \(paths.wlanSocketPath) (ifaces=\(ifaceCount), bsd=\(bsdName), loc_auth=\(locAuth))")
+
         if paths.wineBinaryURL() != nil {
             guard preflight.rosettaInstalled else {
                 throw WineManagerError.launchFailed("Rosetta 2 is required for Wine x86_64 execution")
@@ -401,7 +443,7 @@ final class WineManager: @unchecked Sendable {
         return report
     }
 
-    /// Cleanly terminates Wine (`wineserver -k`), `bambuscan-engine`, and cleans up `Run/` socket files.
+    /// Cleanly terminates Wine (`wineserver -k`), `bambuscan-engine`, the in-process CoreWLAN server, and cleans up `Run/` socket files.
     func shutdownAll() {
         lock.lock()
         let activeWine = wineProcess
@@ -425,6 +467,8 @@ final class WineManager: @unchecked Sendable {
             )
         }
 
+        bs_wlan_server_stop()
+
         if let activeEngine, activeEngine.isRunning {
             activeEngine.terminate()
             if !waitForExit(activeEngine, timeout: 2.0) {
@@ -437,6 +481,7 @@ final class WineManager: @unchecked Sendable {
             kill(pid, SIGKILL)
         }
 
+        try? FileManager.default.removeItem(at: paths.wlanSocketURL)
         try? FileManager.default.removeItem(at: paths.engineSocketURL)
         try? FileManager.default.removeItem(at: paths.enginePidFile)
     }
@@ -450,10 +495,62 @@ final class WineManager: @unchecked Sendable {
     }
 
     func pingEngineSocket(path: String) -> Bool {
-        guard path.utf8.count < 104 else { return false }
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
+        guard let fd = connectUnixSocket(path: path) else { return false }
         defer { Darwin.close(fd) }
+
+        let hdr = encodeHeader(cmd: 2) // BS_CMD_PING
+        guard writeFull(fd: fd, bytes: hdr) else { return true } // Connected cleanly even if peer only tests accept
+        guard let resp = readExact(fd: fd, count: 32) else { return true }
+        return readLE32(resp, at: 0) == 0x42534331
+    }
+
+    private func queryWlanEnumInterfaces(socketPath: String) throws -> (count: UInt32, bsdName: String, locAuth: UInt32) {
+        guard let fd = connectUnixSocket(path: socketPath) else {
+            throw WineManagerError.wlanServerFailedToStart("Unable to connect to \(socketPath)")
+        }
+        defer { Darwin.close(fd) }
+
+        let reqHdr = encodeHeader(cmd: 80) // BS_CMD_WLAN_ENUM_INTERFACES
+        guard writeFull(fd: fd, bytes: reqHdr) else {
+            throw WineManagerError.wlanServerFailedToStart("Failed to write BS_CMD_WLAN_ENUM_INTERFACES request")
+        }
+        guard let respHdr = readExact(fd: fd, count: 32) else {
+            throw WineManagerError.wlanServerFailedToStart("Failed to read BS_CMD_WLAN_ENUM_INTERFACES header")
+        }
+        let magic = readLE32(respHdr, at: 0)
+        let status = readLE32(respHdr, at: 12)
+        let payloadSize = Int(readLE32(respHdr, at: 24))
+        guard magic == 0x42534331, status == 0, payloadSize >= 8, payloadSize <= 65536 else {
+            throw WineManagerError.wlanServerFailedToStart(
+                "Unexpected WLAN enum response (magic=\(magic), status=\(status), size=\(payloadSize))"
+            )
+        }
+        guard let payload = readExact(fd: fd, count: payloadSize) else {
+            throw WineManagerError.wlanServerFailedToStart("Failed to read BS_CMD_WLAN_ENUM_INTERFACES payload")
+        }
+
+        let count = readLE32(payload, at: 0)
+        guard count > 0 else {
+            return (0, "none", 0)
+        }
+        // BsWlanEnumResp: count (0..3), reserved (4..7), ifaces[0] starts at 8 (296 bytes each).
+        // BsWlanInterfaceWire: bsd_name[32] at +24 (=32), location_authorized at +284 (=292).
+        guard payload.count >= 8 + 296 else {
+            throw WineManagerError.wlanServerFailedToStart("Truncated BsWlanEnumResp payload (\(payload.count) bytes)")
+        }
+        let bsdBytes = payload[32..<64].prefix { $0 != 0 }
+        let bsdName = String(decoding: bsdBytes, as: UTF8.self)
+        let locAuth = readLE32(payload, at: 292)
+        return (count, bsdName.isEmpty ? "unknown" : bsdName, locAuth)
+    }
+
+    private func connectUnixSocket(path: String) -> Int32? {
+        guard path.utf8.count < 104 else { return nil }
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+
+        var one: Int32 = 1
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -471,9 +568,14 @@ final class WineManager: @unchecked Sendable {
                 Darwin.connect(fd, sa, len)
             }
         }
-        guard rc == 0 else { return false }
+        guard rc == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
+        return fd
+    }
 
-        // Send BsMsgHeader for BS_CMD_PING (32 bytes): magic=0x42534331, version=1, cmd=2
+    private func encodeHeader(cmd: UInt32, requestId: UInt64 = 1, payloadSize: UInt32 = 0) -> [UInt8] {
         var hdr = [UInt8](repeating: 0, count: 32)
         func writeU32(_ val: UInt32, at offset: Int) {
             hdr[offset] = UInt8(val & 0xFF)
@@ -483,23 +585,57 @@ final class WineManager: @unchecked Sendable {
         }
         writeU32(0x42534331, at: 0)
         writeU32(1, at: 4)
-        writeU32(2, at: 8) // BS_CMD_PING
-        hdr[16] = 1        // request_id = 1
+        writeU32(cmd, at: 8)
+        for i in 0..<8 {
+            hdr[16 + i] = UInt8((requestId >> (i * 8)) & 0xFF)
+        }
+        writeU32(payloadSize, at: 24)
+        return hdr
+    }
 
-        let written = hdr.withUnsafeBytes { ptr in
-            Darwin.write(fd, ptr.baseAddress, ptr.count)
-        }
-        guard written == 32 else { return true } // Connected cleanly even if peer only tests accept
+    private func readLE32(_ buf: [UInt8], at offset: Int) -> UInt32 {
+        UInt32(buf[offset])
+            | (UInt32(buf[offset + 1]) << 8)
+            | (UInt32(buf[offset + 2]) << 16)
+            | (UInt32(buf[offset + 3]) << 24)
+    }
 
-        var resp = [UInt8](repeating: 0, count: 32)
-        let nread = resp.withUnsafeMutableBytes { ptr in
-            Darwin.read(fd, ptr.baseAddress, ptr.count)
+    private func writeFull(fd: Int32, bytes: [UInt8]) -> Bool {
+        var sent = 0
+        return bytes.withUnsafeBytes { ptr in
+            guard let base = ptr.baseAddress else { return bytes.isEmpty }
+            while sent < bytes.count {
+                let n = Darwin.write(fd, base.advanced(by: sent), bytes.count - sent)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                sent += n
+            }
+            return true
         }
-        if nread >= 16 {
-            let magic = UInt32(resp[0]) | (UInt32(resp[1]) << 8) | (UInt32(resp[2]) << 16) | (UInt32(resp[3]) << 24)
-            return magic == 0x42534331
+    }
+
+    private func readExact(fd: Int32, count: Int) -> [UInt8]? {
+        guard count >= 0 else { return nil }
+        if count == 0 { return [] }
+        var buf = [UInt8](repeating: 0, count: count)
+        var got = 0
+        let ok = buf.withUnsafeMutableBytes { ptr in
+            guard let base = ptr.baseAddress else { return false }
+            while got < count {
+                let n = Darwin.read(fd, base.advanced(by: got), count - got)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                got += n
+            }
+            return true
         }
-        return true
+        return ok ? buf : nil
     }
 
     private func replaceSymlink(at linkURL: URL, destinationPath: String) throws {

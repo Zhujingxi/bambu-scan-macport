@@ -20,6 +20,9 @@ int bs_wlan_handle_request(
 
 void bs_wlan_free(void *ptr);
 
+int bs_wlan_server_start(const char *sock_path);
+void bs_wlan_server_stop(void);
+
 #ifdef __cplusplus
 }
 #endif

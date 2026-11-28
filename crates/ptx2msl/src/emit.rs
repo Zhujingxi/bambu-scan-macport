@@ -430,16 +430,34 @@ inline void _ptx_st_shared_spilled(_PtxCtx ctx, ulong off, T v) {
 }
 
 inline uint _ptx_ld_volatile_dev_u32(device const uchar* p) {
-    return *(volatile device const uint*)p;
+    if ((((ulong)p) & 3ul) == 0ul) {
+        return atomic_load_explicit((device atomic_uint*)(ulong)p, memory_order_relaxed);
+    }
+    return _ptx_read_bytes_dev<uint>(p);
 }
 inline ulong _ptx_ld_volatile_dev_u64(device const uchar* p) {
-    return *(volatile device const ulong*)p;
+    if ((((ulong)p) & 3ul) == 0ul) {
+        uint lo = atomic_load_explicit((device atomic_uint*)(ulong)p, memory_order_relaxed);
+        uint hi = atomic_load_explicit((device atomic_uint*)(ulong)(p + 4), memory_order_relaxed);
+        return as_type<ulong>(uint2(lo, hi));
+    }
+    return _ptx_read_bytes_dev<ulong>(p);
 }
 inline void _ptx_st_volatile_dev_u32(device uchar* p, uint v) {
-    *(volatile device uint*)p = v;
+    if ((((ulong)p) & 3ul) == 0ul) {
+        atomic_store_explicit((device atomic_uint*)(ulong)p, v, memory_order_relaxed);
+        return;
+    }
+    _ptx_write_bytes_dev<uint>(p, v);
 }
 inline void _ptx_st_volatile_dev_u64(device uchar* p, ulong v) {
-    *(volatile device ulong*)p = v;
+    if ((((ulong)p) & 3ul) == 0ul) {
+        uint2 _u = as_type<uint2>(v);
+        atomic_store_explicit((device atomic_uint*)(ulong)p, _u.x, memory_order_relaxed);
+        atomic_store_explicit((device atomic_uint*)(ulong)(p + 4), _u.y, memory_order_relaxed);
+        return;
+    }
+    _ptx_write_bytes_dev<ulong>(p, v);
 }
 
 // 32-bit atomics across global / shared / generic
@@ -2161,10 +2179,23 @@ impl<'a> FuncEmitCtx<'a> {
         Ok((sp, expr))
     }
 
+    fn emit_seq_cst_fence(space: StateSpace, out: &mut String) {
+        match space {
+            StateSpace::Shared => out.push_str(
+                "atomic_thread_fence(mem_flags::mem_device_and_threadgroup, memory_order_seq_cst, thread_scope_threadgroup); ",
+            ),
+            StateSpace::Global | StateSpace::Generic | StateSpace::Reg => out.push_str(
+                "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device); ",
+            ),
+            _ => {}
+        }
+    }
+
     fn emit_ld(&mut self, line: usize, mods: &[String], operands: &[Operand], out: &mut String) -> Result<(), String> {
         let ty = find_last_type(mods).ok_or_else(|| format!("line {line}: ld missing type"))?;
         let explicit_space = find_space(mods);
         let is_vol = mods.iter().any(|m| m == "volatile" || m == "relaxed" || m == "acquire");
+        let has_acq = mods.iter().any(|m| m == "acquire");
         let vec_len = if mods.iter().any(|m| m == "v4") {
             4
         } else if mods.iter().any(|m| m == "v2") {
@@ -2184,9 +2215,6 @@ impl<'a> FuncEmitCtx<'a> {
             return Err(format!("line {line}: ld vector len mismatch"));
         }
 
-        if is_vol && matches!(space, StateSpace::Global | StateSpace::Generic) {
-            out.push_str("atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, thread_scope_device); ");
-        }
         let _ = write!(out, "{{ ulong _la = ({addr_expr}); ");
         for (i, d) in dsts.iter().enumerate() {
             let elem_off = (i as u32) * esz;
@@ -2225,8 +2253,9 @@ impl<'a> FuncEmitCtx<'a> {
                     }
                 }
                 StateSpace::Generic | StateSpace::Reg => {
-                    if is_vol && esz == 4 {
-                        format!("((({e_addr} >> 56) == 0ul) ? as_type<{msl_t}>(_ptx_ld_volatile_dev_u32((device const uchar*){e_addr})) : _ptx_ld_generic<{msl_t}>(_ptx_ctx, {e_addr}))")
+                    if is_vol && (esz == 4 || esz == 8) {
+                        let fn_name = if esz == 4 { "_ptx_ld_volatile_dev_u32" } else { "_ptx_ld_volatile_dev_u64" };
+                        format!("((({e_addr} >> 56) == 0ul) ? as_type<{msl_t}>({fn_name}((device const uchar*){e_addr})) : _ptx_ld_generic<{msl_t}>(_ptx_ctx, {e_addr}))")
                     } else {
                         format!("_ptx_ld_generic<{msl_t}>(_ptx_ctx, {e_addr})")
                     }
@@ -2234,6 +2263,9 @@ impl<'a> FuncEmitCtx<'a> {
             };
             let assign = self.assign_to(d, &read_e, ty)?;
             let _ = write!(out, "{assign} ");
+        }
+        if has_acq {
+            Self::emit_seq_cst_fence(space, out);
         }
         out.push('}');
         Ok(())
@@ -2243,6 +2275,7 @@ impl<'a> FuncEmitCtx<'a> {
         let ty = find_last_type(mods).ok_or_else(|| format!("line {line}: st missing type"))?;
         let explicit_space = find_space(mods);
         let is_vol = mods.iter().any(|m| m == "volatile" || m == "relaxed" || m == "release");
+        let has_rel = mods.iter().any(|m| m == "release");
         let vec_len = if mods.iter().any(|m| m == "v4") {
             4
         } else if mods.iter().any(|m| m == "v2") {
@@ -2263,6 +2296,9 @@ impl<'a> FuncEmitCtx<'a> {
         }
 
         let _ = write!(out, "{{ ulong _sa = ({addr_expr}); ");
+        if has_rel {
+            Self::emit_seq_cst_fence(space, out);
+        }
         for (i, s) in srcs.iter().enumerate() {
             let val_e = self.read_as(s, ty)?;
             let elem_off = (i as u32) * esz;
@@ -2311,12 +2347,21 @@ impl<'a> FuncEmitCtx<'a> {
                     let _ = write!(out, "_ptx_write_bytes_dev<{msl_t}>(_ptx_ctx.consts + ({e_addr} & ~_BS_PTR_TAG_MASK), {typed_v}); ");
                 }
                 StateSpace::Generic | StateSpace::Reg => {
-                    let _ = write!(out, "_ptx_st_generic<{msl_t}>(_ptx_ctx, {e_addr}, {typed_v}); ");
+                    if is_vol && (esz == 4 || esz == 8) {
+                        let (fn_name, cast_ty) = if esz == 4 {
+                            ("_ptx_st_volatile_dev_u32", "uint")
+                        } else {
+                            ("_ptx_st_volatile_dev_u64", "ulong")
+                        };
+                        let _ = write!(
+                            out,
+                            "if (({e_addr} >> 56) == 0ul) {{ {fn_name}((device uchar*){e_addr}, as_type<{cast_ty}>({typed_v})); }} else {{ _ptx_st_generic<{msl_t}>(_ptx_ctx, {e_addr}, {typed_v}); }} "
+                        );
+                    } else {
+                        let _ = write!(out, "_ptx_st_generic<{msl_t}>(_ptx_ctx, {e_addr}, {typed_v}); ");
+                    }
                 }
             }
-        }
-        if is_vol && matches!(space, StateSpace::Global | StateSpace::Generic) {
-            out.push_str("atomic_thread_fence(mem_flags::mem_device, memory_order_relaxed, thread_scope_device); ");
         }
         out.push('}');
         Ok(())

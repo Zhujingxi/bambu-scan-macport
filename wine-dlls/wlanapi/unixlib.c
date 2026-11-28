@@ -29,8 +29,9 @@ static int wlan_ipc_roundtrip(uint32_t cmd,
                               const void *req, uint32_t req_len,
                               uint32_t *out_status,
                               void **out_resp, uint32_t *out_resp_len) {
-    return bs_ipc_call(&g_ipc, cmd, req, req_len,
-                       out_status, out_resp, out_resp_len, NULL);
+    return bs_ipc_call_with_preferred_env(&g_ipc, "BAMBUSCAN_WLAN_SOCK",
+                                          cmd, req, req_len,
+                                          out_status, out_resp, out_resp_len, NULL);
 }
 
 static uint32_t bs_status_to_win32(uint32_t status) {

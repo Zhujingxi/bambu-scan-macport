@@ -106,10 +106,10 @@ fi
 
 echo "==> Signing native arm64 executables and outer .app bundle"
 if [[ -f "$APP_DIR/Contents/MacOS/bambuscan-ptx-compile" ]]; then
-  codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements "$ROOT/packaging/BambuScan.entitlements" "$APP_DIR/Contents/MacOS/bambuscan-ptx-compile"
+  codesign --force --sign "$SIGN_IDENTITY" --identifier io.github.bambus1.macport.ptx-compile --options runtime --entitlements "$ROOT/packaging/BambuScan.entitlements" "$APP_DIR/Contents/MacOS/bambuscan-ptx-compile"
 fi
 if [[ -f "$APP_DIR/Contents/MacOS/bambuscan-engine" ]]; then
-  codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements "$ROOT/packaging/BambuScan.entitlements" "$APP_DIR/Contents/MacOS/bambuscan-engine"
+  codesign --force --sign "$SIGN_IDENTITY" --identifier io.github.bambus1.macport.engine --options runtime --entitlements "$ROOT/packaging/BambuScan.entitlements" "$APP_DIR/Contents/MacOS/bambuscan-engine"
 fi
 codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements "$ROOT/packaging/BambuScan.entitlements" "$APP_DIR/Contents/MacOS/BambuScanLauncher"
 codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements "$ROOT/packaging/BambuScan.entitlements" "$APP_DIR"

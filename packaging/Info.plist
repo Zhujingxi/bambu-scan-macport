@@ -30,7 +30,11 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Bambu Scan communicates with the Bambu Lab S1 3D scanner over your local network.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>Bambu Scan uses Location permission to discover and configure the Bambu Lab S1 3D scanner Wi-Fi network via CoreWLAN.</string>
 	<key>NSLocationUsageDescription</key>
+	<string>Bambu Scan uses Location permission to discover and configure the Bambu Lab S1 3D scanner Wi-Fi network via CoreWLAN.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Bambu Scan uses Location permission to discover and configure the Bambu Lab S1 3D scanner Wi-Fi network via CoreWLAN.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>

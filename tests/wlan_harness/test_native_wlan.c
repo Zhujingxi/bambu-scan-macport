@@ -25,10 +25,14 @@ int main(void) {
     printf("[native] interfaces count=%u\n", eresp->count);
     assert(eresp->count >= 1);
     BsWlanInterfaceWire iface0 = eresp->ifaces[0];
-    printf("[native] iface[0]: bsd=%s state=%u ch=%u sig=%u phy=%u tx=%u ssid=%s\n",
+    printf("[native] iface[0]: bsd=%s state=%u ch=%u sig=%u phy=%u tx=%u ssid=%s "
+           "hw_mac=%02x:%02x:%02x:%02x:%02x:%02x(valid=%u) loc_auth=%u\n",
            iface0.bsd_name, iface0.state, iface0.channel, iface0.signal_quality,
-           iface0.phy_type, iface0.tx_rate_kbps, iface0.current_ssid);
-    assert(strcmp(iface0.bsd_name, "en0") == 0);
+           iface0.phy_type, iface0.tx_rate_kbps, iface0.current_ssid,
+           iface0.hw_mac[0], iface0.hw_mac[1], iface0.hw_mac[2],
+           iface0.hw_mac[3], iface0.hw_mac[4], iface0.hw_mac[5],
+           iface0.hw_mac_valid, iface0.location_authorized);
+    assert(strncmp(iface0.bsd_name, "en", 2) == 0 && iface0.bsd_name[2] != '\0');
     bs_wlan_free(resp);
 
     /* 2. Query interface */

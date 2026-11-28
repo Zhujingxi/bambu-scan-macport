@@ -27,10 +27,12 @@ struct AppPaths: Sendable {
     let logsDir: URL
     let runDir: URL
     let engineSocketURL: URL
+    let wlanSocketURL: URL
     let enginePidFile: URL
     let downloadsStagingDir: URL
 
     var engineSocketPath: String { engineSocketURL.path }
+    var wlanSocketPath: String { wlanSocketURL.path }
 
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -56,6 +58,7 @@ struct AppPaths: Sendable {
         logsDir = baseDir.appendingPathComponent("Logs", isDirectory: true)
         runDir = baseDir.appendingPathComponent("Run", isDirectory: true)
         engineSocketURL = runDir.appendingPathComponent("engine.sock")
+        wlanSocketURL = runDir.appendingPathComponent("wlan.sock")
         enginePidFile = runDir.appendingPathComponent("engine.pid")
         downloadsStagingDir = baseDir
             .appendingPathComponent("Cache", isDirectory: true)

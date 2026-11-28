@@ -26,6 +26,7 @@ $(WIN_DIR) $(UNIX_DIR):
 $(PE_DLL): wlanapi.c wlanapi.def unixlib.h $(INC_DIR)/bambuscan_protocol.h $(WLAN_RT)/bs_wlan_wire.h | $(WIN_DIR)
 	$(CC_PE) $(CFLAGS_PE) -shared wlanapi.c wlanapi.def \
 		-Wl,--out-implib,$(PE_IMPLIB) \
+		-liphlpapi -lws2_32 \
 		-o $@
 	python3 -c 'import pathlib, struct; p = pathlib.Path("$@"); b = bytearray(p.read_bytes()); pe = struct.unpack_from("<I", b, 0x3c)[0]; assert pe >= 0x60, f"pe_off={pe:#x}"; b[0x40:0x60] = b"Wine builtin DLL".ljust(32, b"\x00"); p.write_bytes(b)'
 
