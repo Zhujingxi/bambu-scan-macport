@@ -52,6 +52,18 @@ audit_app_bundle() {
 
   [[ -d "$bundle/Contents/MacOS" ]] || fail "$label missing Contents/MacOS"
   [[ -f "$bundle/Contents/Info.plist" ]] || fail "$label missing Contents/Info.plist"
+  local wine_dir="$bundle/Contents/Resources/wine"
+  local legacy_mesa="$wine_dir/mesa-zink"
+  [[ ! -e "$legacy_mesa" && ! -L "$legacy_mesa" ]] || fail "$label contains the legacy Mesa shader replacements"
+  if [[ -d "$wine_dir" || "$ALLOW_PARTIAL" != "1" ]]; then
+    (
+      cd "$wine_dir/mesa" &&
+        shasum -a 256 -c --status <<'CHECKSUMS'
+82899c9768c70fa060be588eb1fa831abbb83c6bed4071a4c7df86abb89bb12a  opengl32.dll
+ee6a83b17f59075a0d35cc782c522131d7c536b21d58070bd8faa5ae5689735b  libgallium_wgl.dll
+CHECKSUMS
+    ) || fail "$label is missing the stock Mesa 26.3.1 OpenGL DLLs or their checksums differ"
+  fi
   plutil -lint "$bundle/Contents/Info.plist" >/dev/null || fail "$label Info.plist failed plutil -lint"
 
   local launcher="$bundle/Contents/MacOS/BambuScanLauncher"
@@ -115,7 +127,7 @@ fi
 echo "==> [3/3] Auditing mounted DMG ($DMG_PATH)"
 [[ -f "$DMG_PATH" ]] || fail "DMG not found at $DMG_PATH"
 
-MNT_DIR="$(mktemp -d /tmp/bambuscan-dmg-audit.XXXXXX)"
+MNT_DIR="$(mktemp -d /private/tmp/bambuscan-dmg-audit.XXXXXX)"
 cleanup() {
   if mount | grep -q "on $MNT_DIR "; then
     hdiutil detach "$MNT_DIR" -quiet || hdiutil detach "$MNT_DIR" -force -quiet || true
@@ -129,4 +141,4 @@ hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MNT_DIR" -quiet
 [[ -L "$MNT_DIR/Applications" ]] || fail "Mounted DMG missing /Applications symlink"
 audit_app_bundle "$MNT_DIR/Bambu Scan.app" "mounted DMG Bambu Scan.app"
 
-echo "AUDIT PASSED: repository, .app bundle, and .dmg are completely clean."
+echo "AUDIT PASSED: checked repository paths, app bundle, and disk image."

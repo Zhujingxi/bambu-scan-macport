@@ -27,7 +27,7 @@ Audit target:
 | 11 | `0x1700` | `?process@NAFNet@IR@@QEAAXPEBEPEAEHH@Z` | `public: void IR::NAFNet::process(uint8_t const *, uint8_t *, int, int)` |
 | 12 | `0x6d90` | `?process@ResrGan@SR@@QEAAXPEBEPEAEHH@Z` | `public: void SR::ResrGan::process(uint8_t const *, uint8_t *, int, int)` |
 
-Note: Exports 7 and 8 share RVA `0x1800015b0` via MSVC ICF/COMDAT folding (`movups xmm0, [rdx]; mov rax, rcx; movups [rcx], xmm0; ret`), directly confirming identical 16-byte class layout.
+Exports 7 and 8 share an implementation at RVA `0x1800015b0`. Both classes use the same 16-byte layout.
 
 ---
 
@@ -37,7 +37,7 @@ Note: Exports 7 and 8 share RVA `0x1800015b0` via MSVC ICF/COMDAT folding (`movu
 Both `IR::NAFNet` and `SR::ResrGan` use an identical 16-byte pimpl wrapper layout:
 - `+0x00` (8 bytes): `Impl *impl` (`NAFNetImpl*` or `ResrGanImpl*`)
 - `+0x08` (1 byte): `bool initialized` (copied from `impl->initialized` after `init()`)
-- `+0x09..0x0F` (7 bytes): tail padding (confirmed by `0x1800015b0`: `movups xmmword ptr [rcx], xmm0` copying 16 bytes, and `btm_texture_map.dll` reading `byte ptr [rbp - 0x38]` for `this` at `[rbp - 0x40]`).
+- `+0x09..0x0F` (7 bytes): tail padding.
 
 Internal `Impl` sizes (for reference; our replacement isolates state out-of-line in a mutex-protected hash map keyed by `this`):
 - `NAFNetImpl` (`0x30` = 48 bytes allocated at `0x18000132e`):
@@ -111,7 +111,7 @@ Verified directly from **both** `rc_super_resolution.dll` and `btm_texture_map.d
   - **`SR::ResrGan` (`scale = 2x`)**:
     - Output dimensions are **`(2 * width, 2 * height)`**, buffer size `(2 * width) * (2 * height) * 3 = 12 * width * height` bytes.
     - Proof in `rc_super_resolution.dll`: `ResrGanImpl::process` (`0x180007cd2..0x180007ce6`) creates `2*H x 2*W` `CV_32FC3`; `ResrGanImpl` inference helper (`0x180006e6e..0x180006e7b`) allocates `4 * in_bytes` (`(2*tile_h)*(2*tile_w)*3*sizeof(float)`); `0x180008725` copies `12 * W * H` bytes to `dst`.
-    - Proof in `btm_texture_map.dll`: `0x1800b94ea..0x1800b950a` allocates `2*rows x 2*cols CV_8UC3` destination before `ResrGan::process`, and `0x1800b95d0..0x1800b95e4` doubles both texture dimension fields (`add eax, eax`) immediately after `ResrGan::process`.
+    - The caller allocates a `CV_8UC3` destination with twice the input width and height, then updates the texture dimensions after processing.
     - Tiling inside `ResrGanImpl::process` (`0x180007c96..0x180008347`): processes `256 x 256` tiles (`ceil(H/256) x ceil(W/256)`) with `10`-pixel overlap (`-10` / `+10`), cropping the central non-overlapped `2x` region into the `2H x 2W` output `cv::Mat`.
 
 ---

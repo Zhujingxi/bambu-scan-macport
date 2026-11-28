@@ -1,12 +1,12 @@
 # Bambu Scan for macOS (unofficial)
 
-Run Bambu Lab's Windows-only **Bambu Scan** 3D scanner software on Apple Silicon Macs. The app bundles Wine, a Metal 3 CUDA engine and a Wi-Fi bridge, so Bambu Scan runs natively on Apple Silicon without an NVIDIA GPU.
+Run Bambu Lab's Windows **Bambu Scan** 3D scanner software on Apple Silicon Macs. The wrapper uses Wine to run the user-installed Windows app and bridges CUDA compute and Wi-Fi to macOS.
 
 > [!WARNING]
 > **This is an unofficial community project. It is not affiliated with, endorsed by or supported by Bambu Lab.**
 > Don't report problems with this port to Bambu Lab support. Open an [issue here](https://github.com/Zhujingxi/bambu-scan-macport/issues) instead.
 
-This repository contains **no Bambu Lab software**. You download the official Windows installer yourself and the app imports it on first launch.
+The wrapper's source and distribution contain the macOS launcher and compatibility code. On first launch, supply the official Windows installer or download it from Bambu Lab. The wrapper imports it into your local Wine prefix under `~/Library/Application Support/BambuScan/`.
 
 ## What works
 
@@ -14,7 +14,7 @@ Tested with Bambu Scan `01.00.00.50` on Apple Silicon (macOS 14+).
 
 | Feature | Status |
 | --- | --- |
-| App UI and 3D viewport (OpenGL 4.6 via Mesa) | ✅ |
+| App UI and 3D viewport (OpenGL 4.6 via Mesa llvmpipe on the CPU) | ✅ |
 | CUDA compute on Metal 3 (fusion, meshing, calibration) | ✅ |
 | Texture restoration and super-resolution on Metal | ✅ |
 | Connecting over the scanner's Wi-Fi hotspot | ✅ |
@@ -31,7 +31,7 @@ Tested with Bambu Scan `01.00.00.50` on Apple Silicon (macOS 14+).
 
 ## Install
 
-1. Download `BambuScan-0.1.0-arm64.dmg` from the [latest release](https://github.com/Zhujingxi/bambu-scan-macport/releases/latest), open it and drag **Bambu Scan.app** into `/Applications`.
+1. [Build the disk image](#build-from-source), open `dist/BambuScan-0.1.0-arm64.dmg`, and drag **Bambu Scan.app** into `/Applications`.
 2. Because the app is not notarized, clear the quarantine flag once:
    ```bash
    xattr -dr com.apple.quarantine "/Applications/Bambu Scan.app"
@@ -90,13 +90,13 @@ Run `--headless-smoke` first. Logs are in `~/Library/Application Support/BambuSc
 
 ## Build from source
 
-You need an Apple Silicon Mac (macOS 14+) with Xcode Command Line Tools, [Rust](https://rustup.rs/), `mingw-w64` (`brew install mingw-w64`), `python3`, and Wine Stable at `/Applications/Wine Stable.app` (or set `BAMBUSCAN_WINE_SRC`). The GPU OpenGL build ([`wine-dlls/mesa-zink`](wine-dlls/mesa-zink/Makefile)) also needs [`uv`](https://docs.astral.sh/uv/) and `bison` 3 (`brew install bison`).
+You need an Apple Silicon Mac (macOS 14+) with Xcode Command Line Tools, [Rust](https://rustup.rs/), `mingw-w64` (`brew install mingw-w64`), `python3`, and Wine Stable at `/Applications/Wine Stable.app` (or set `BAMBUSCAN_WINE_SRC` to the Wine runtime directory).
 
 ```bash
 # Build all components and package dist/BambuScan-0.1.0-arm64.dmg
 ./scripts/build_dmg.sh
 
-# Audit that no proprietary files are included
+# Check the source paths, app bundle, and disk image before distribution
 ./scripts/verify_clean_dist.sh
 
 # Run compiler tests and headless smoke check
@@ -113,7 +113,7 @@ Bambu Scan doesn't work on macOS under plain Wine. This repo fixes each problem:
 | Setting up Wine, Rosetta 2 and the app by hand | First-run wizard imports the official installer into an isolated Wine prefix | [`macos-app/`](macos-app/) |
 | No NVIDIA GPU or CUDA 12 on Apple Silicon | Translates CUDA PTX kernels to Metal 3 (`ptx2msl`) and bridges `cudart64_12.dll` to a native arm64 Metal engine | [`crates/ptx2msl/`](crates/ptx2msl/), [`native/metal-runtime/`](native/metal-runtime/), [`wine-dlls/cudart64_12/`](wine-dlls/cudart64_12/) |
 | Texture restoration and super-resolution require TensorRT | Native Metal/MPS replacement behind `rc_super_resolution.dll` and a `nvinfer_10.dll` stub | [`native/sr-runtime/`](native/sr-runtime/), [`wine-dlls/rc_super_resolution/`](wine-dlls/rc_super_resolution/), [`wine-dlls/nvinfer_10/`](wine-dlls/nvinfer_10/) |
-| macOS OpenGL stops at 4.1, but the 3D viewport needs 4.6 | Bundles Mesa built from source with zink (GL on MoltenVK, so it renders on the GPU), MoltenVK workarounds enabled for Windows builds and geometry shaders emulated with tessellation (Metal has none); Mesa `llvmpipe` stays as the CPU fallback (`BAMBUSCAN_GL=llvmpipe`) | [`wine-dlls/mesa-zink`](wine-dlls/mesa-zink/Makefile), [`scripts/build_dmg.sh`](scripts/build_dmg.sh), [`packaging/MESA_NOTICE.txt`](packaging/MESA_NOTICE.txt) |
+| macOS OpenGL stops at 4.1, but the 3D viewport needs 4.6 | Bundles stock Mesa llvmpipe to run OpenGL shaders from the locally imported Windows app | [`scripts/build_dmg.sh`](scripts/build_dmg.sh), [`packaging/MESA_NOTICE.txt`](packaging/MESA_NOTICE.txt) |
 | The app can't control Wi-Fi to join the scanner's hotspot | Replacement `wlanapi.dll` bridged to macOS CoreWLAN | [`wine-dlls/wlanapi/`](wine-dlls/wlanapi/), [`native/wlan-runtime/`](native/wlan-runtime/) |
 | VRAM check fails on Unified Memory | Replacement `gpu_info.dll` reporting Unified Memory capacity | [`wine-dlls/gpu_info/`](wine-dlls/gpu_info/) |
 | Missing C11 threading symbols under Wine | Minimal `vcruntime140_threads.dll` backed by Win32 primitives | [`wine-dlls/vcruntime140_threads/`](wine-dlls/vcruntime140_threads/) |
@@ -122,4 +122,4 @@ Technical audits and benchmarks are in [`docs/`](docs/).
 
 ## License
 
-Bambu Scan is proprietary software owned by Bambu Lab and is not included here. Bundled third-party components (Wine, Mesa / LLVM — see [`packaging/MESA_NOTICE.txt`](packaging/MESA_NOTICE.txt)) keep their own licenses.
+The official Windows installer provides Bambu Scan under its own terms. Bundled third-party components (Wine, Mesa, and LLVM) keep their own licenses. See [`packaging/MESA_NOTICE.txt`](packaging/MESA_NOTICE.txt).
