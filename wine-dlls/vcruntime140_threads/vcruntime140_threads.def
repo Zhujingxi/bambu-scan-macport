@@ -1,0 +1,10 @@
+LIBRARY vcruntime140_threads.dll
+EXPORTS
+    call_once
+    thrd_current
+    thrd_equal
+    thrd_yield
+    tss_create
+    tss_delete
+    tss_get
+    tss_set

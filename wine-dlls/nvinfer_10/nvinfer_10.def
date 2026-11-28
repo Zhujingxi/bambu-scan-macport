@@ -1,0 +1,9 @@
+LIBRARY nvinfer_10.dll
+EXPORTS
+    createInferRuntime_INTERNAL
+    createInferBuilder_INTERNAL
+    getInferLibVersion
+    getInferLibMajorVersion
+    getInferLibMinorVersion
+    getInferLibPatchVersion
+    getInferLibBuildVersion
