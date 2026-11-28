@@ -7,6 +7,10 @@ Source: https://gitlab.freedesktop.org/mesa/mesa/-/tree/mesa-26.3.1
         https://github.com/pal1000/mesa-dist-win (build scripts)
         https://github.com/llvm/llvm-project (LLVM, statically linked into libgallium_wgl.dll)
 
+mesa-zink/ (GPU OpenGL through MoltenVK) is built from the same Mesa 26.3.1 source tarball
+(https://archive.mesa3d.org/mesa-26.3.1.tar.xz) with the changes in wine-dlls/mesa-zink of this
+project (mesa-zink.patch, gs_emul.c); it contains no LLVM.
+
 Licenses: Mesa is distributed mainly under the MIT license below; individual files may carry
 other permissive licenses (see https://docs.mesa3d.org/license.html). LLVM is licensed under
 the Apache License v2.0 with LLVM Exceptions (https://llvm.org/LICENSE.txt).
