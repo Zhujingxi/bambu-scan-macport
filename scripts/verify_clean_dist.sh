@@ -29,7 +29,7 @@ check_git_paths() {
       crates/ptx2msl/tests/fixtures/*.ptx)
         continue
         ;;
-      *.exe|*.msi|*.dll|*.so|*.dylib|*.model|*.fatbin|*.cubin|*.ptx|*.bspreset|*.qm|*.dmg|*.app|*.app/*|ExtractedApp/*|ExtractedPTX/*|WinePrefix/*|Bambu_Scan_*)
+      *.exe|*.msi|*.dll|*.so|*.dylib|*.model|*.fatbin|*.cubin|*.ptx|*.bspreset|*.qm|*.dmg|*.app|*.app/*|ExtractedApp/*|ExtractedPTX/*|WinePrefix/*|Bambu_Scan_*|*/gs_emul.c)
         fail "$label contains prohibited binary/proprietary file: $path"
         ;;
     esac
@@ -63,6 +63,14 @@ audit_app_bundle() {
 ee6a83b17f59075a0d35cc782c522131d7c536b21d58070bd8faa5ae5689735b  libgallium_wgl.dll
 CHECKSUMS
     ) || fail "$label is missing the stock Mesa 26.3.1 OpenGL DLLs or their checksums differ"
+    # GPU OpenGL built by wine-dlls/mesa-kk from pinned Mesa: zink DLLs plus the x86_64 KosmicKrisp Vulkan driver
+    local kk="$wine_dir/mesa-kk"
+    for f in opengl32.dll libgallium_wgl.dll MESA_NOTICE.txt vulkan/libMoltenVK.dylib vulkan/libvulkan_kosmickrisp.dylib; do
+      [[ -f "$kk/$f" ]] || fail "$label missing mesa-kk/$f"
+    done
+    for f in "$kk"/vulkan/*.dylib; do
+      [[ "$(file -b "$f")" == *x86_64* ]] || fail "$label ${f#$bundle/} is not x86_64 (Wine runs under Rosetta)"
+    done
   fi
   plutil -lint "$bundle/Contents/Info.plist" >/dev/null || fail "$label Info.plist failed plutil -lint"
 

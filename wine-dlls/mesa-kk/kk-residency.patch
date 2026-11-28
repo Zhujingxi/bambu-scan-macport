@@ -1,0 +1,67 @@
+diff --color -ru a/src/kosmickrisp/bridge/mtl_command_queue.m b/src/kosmickrisp/bridge/mtl_command_queue.m
+--- a/src/kosmickrisp/bridge/mtl_command_queue.m	2026-11-29 00:34:40
++++ b/src/kosmickrisp/bridge/mtl_command_queue.m	2026-11-29 00:34:40
+@@ -8,6 +8,7 @@
+ 
+ #include <Metal/MTLDevice.h>
+ #include <Metal/MTLCommandQueue.h>
++#include <QuartzCore/CAMetalLayer.h>
+ 
+ /* MTL4CommitOptions */
+ mtl_commit_options *
+@@ -114,8 +115,12 @@
+ {
+    @autoreleasepool {
+       id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+-      id<MTLDrawable> d = (id<MTLDrawable>)drawable;
++      id<CAMetalDrawable> d = (id<CAMetalDrawable>)drawable;
+       [q waitForDrawable:d];
++      /* Only the commit that writes the drawable needs its layer's residency set. Keeping one set per
++       * swapchain on the queue (as the WSI did) hits Metal's limit of 32 sets per queue once an app has
++       * more than 32 windows with a swapchain. */
++      [q addResidencySet:d.layer.residencySet];
+    }
+ }
+ 
+@@ -124,7 +129,9 @@
+ {
+    @autoreleasepool {
+       id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+-      id<MTLDrawable> d = (id<MTLDrawable>)drawable;
++      id<CAMetalDrawable> d = (id<CAMetalDrawable>)drawable;
+       [q signalDrawable:d];
++      /* removal only affects later commits */
++      [q removeResidencySet:d.layer.residencySet];
+    }
+ }
+diff --color -ru a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+--- a/src/kosmickrisp/vulkan/kk_wsi.c	2026-11-29 00:34:40
++++ b/src/kosmickrisp/vulkan/kk_wsi.c	2026-11-29 00:34:52
+@@ -90,17 +90,6 @@
+    cmd->drawable = drawable;
+ }
+ 
+-static void *
+-kk_get_mtl4_command_queue(VkDevice device)
+-{
+-   VK_FROM_HANDLE(kk_device, dev, device);
+-   if (dev->has_queue) {
+-      return dev->queue.mtl_handle;
+-   }
+-
+-   return NULL;
+-}
+-
+ static struct vk_queue *
+ kk_get_blit_queue(VkDevice device)
+ {
+@@ -129,7 +118,8 @@
+    wsi->metal.bind_drawable_to_vkimage = kk_bind_drawable_to_vkimage;
+    wsi->metal.encode_drawable_present = kk_encode_drawable_present;
+    wsi->metal.cmd_blit_image = kk_wsi_cmd_blit_image;
+-   wsi->metal.get_mtl4_command_queue = kk_get_mtl4_command_queue;
++   /* No get_mtl4_command_queue: the queue makes each layer resident per present
++    * (mtl_command_queue_wait_for_drawable). */
+    wsi->get_blit_queue = kk_get_blit_queue;
+ 
+    pdev->vk.wsi_device = wsi;

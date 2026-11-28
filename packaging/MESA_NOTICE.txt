@@ -7,6 +7,13 @@ Source: https://gitlab.freedesktop.org/mesa/mesa/-/tree/mesa-26.3.1
         https://github.com/pal1000/mesa-dist-win (build scripts)
         https://github.com/llvm/llvm-project (LLVM, statically linked into libgallium_wgl.dll)
 
+mesa-kk/ (GPU OpenGL on macOS 26+: zink on the KosmicKrisp Vulkan driver) is built from
+Mesa main commit 674c54fd70e3c9b969075da767601254f826a447
+(https://gitlab.freedesktop.org/mesa/mesa/-/archive/674c54fd70e3c9b969075da767601254f826a447/mesa-674c54fd70e3c9b969075da767601254f826a447.tar.gz,
+SHA-256 9ca2dfb7c4d74c802eb2e6bd0a26f180352aa967f832dce5c1dccb4396cecdb1) by wine-dlls/mesa-kk of this
+project, with its kk-residency.patch (KosmicKrisp presents to more than 32 windows). vulkan/libMoltenVK.dylib is that project's kk_shim.c (MIT), which forwards to
+vulkan/libvulkan_kosmickrisp.dylib; it is not MoltenVK. mesa-kk contains no LLVM.
+
 Licenses: Mesa is distributed mainly under the MIT license below; individual files may carry
 other permissive licenses (see https://docs.mesa3d.org/license.html). LLVM is licensed under
 the Apache License v2.0 with LLVM Exceptions (https://llvm.org/LICENSE.txt).
