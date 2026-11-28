@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_DIR="$ROOT/dist/Bambu Scan.app"
+APP_DIR="$ROOT/dist/Bambu Scan (macport).app"
 DMG_PATH="$ROOT/dist/BambuScan-0.1.0-arm64.dmg"
 REPO_ONLY=0
 ALLOW_PARTIAL="${ALLOW_PARTIAL:-0}"
@@ -125,11 +125,11 @@ CHECKSUMS
   echo "    OK: $label passed clean-bundle, arm64 arch, and codesign checks"
 }
 
-echo "==> [2/3] Auditing dist/Bambu Scan.app"
+echo "==> [2/3] Auditing dist/Bambu Scan (macport).app"
 if [[ -d "$APP_DIR" ]]; then
-  audit_app_bundle "$APP_DIR" "dist/Bambu Scan.app"
+  audit_app_bundle "$APP_DIR" "dist/Bambu Scan (macport).app"
 else
-  fail "dist/Bambu Scan.app not found (run scripts/build_dmg.sh first)"
+  fail "dist/Bambu Scan (macport).app not found (run scripts/build_dmg.sh first)"
 fi
 
 echo "==> [3/3] Auditing mounted DMG ($DMG_PATH)"
@@ -145,8 +145,8 @@ cleanup() {
 trap cleanup EXIT
 
 hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MNT_DIR" -quiet
-[[ -d "$MNT_DIR/Bambu Scan.app" ]] || fail "Mounted DMG missing Bambu Scan.app"
+[[ -d "$MNT_DIR/Bambu Scan (macport).app" ]] || fail "Mounted DMG missing Bambu Scan (macport).app"
 [[ -L "$MNT_DIR/Applications" ]] || fail "Mounted DMG missing /Applications symlink"
-audit_app_bundle "$MNT_DIR/Bambu Scan.app" "mounted DMG Bambu Scan.app"
+audit_app_bundle "$MNT_DIR/Bambu Scan (macport).app" "mounted DMG Bambu Scan (macport).app"
 
 echo "AUDIT PASSED: checked repository paths, app bundle, and disk image."

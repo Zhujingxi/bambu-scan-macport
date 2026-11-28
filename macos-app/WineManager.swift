@@ -302,7 +302,7 @@ final class WineManager: @unchecked Sendable {
         throw WineManagerError.engineFailedToStart("Timed out waiting for \(paths.engineSocketPath)")
     }
 
-    /// Starts the in-process CoreWLAN AF_UNIX server on `Run/wlan.sock` so Location Services TCC applies to Bambu Scan.app.
+    /// Starts the in-process CoreWLAN AF_UNIX server on `Run/wlan.sock` so Location Services TCC applies to Bambu Scan (macport).app.
     func startWlanServerIfNeeded() throws {
         try paths.ensureBaseDirectories()
         setenv("BAMBUSCAN_WLAN_PROFILES", paths.wlanProfilesDir.path, 1)

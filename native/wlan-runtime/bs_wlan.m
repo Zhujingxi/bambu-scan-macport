@@ -398,7 +398,7 @@ static void bs_fill_interface_wire(CWInterface *iface, BsWlanInterfaceWire *out)
         dispatch_once(&loc_warn_once, ^{
             fprintf(stderr,
                     "[bs_wlan] WARNING: Wi-Fi interface %s is connected, but macOS Location Services is redacting SSIDs. "
-                    "Location Services permission must be granted for Bambu Scan.app.\n",
+                    "Location Services permission must be granted for Bambu Scan (macport).app.\n",
                     out->bsd_name);
         });
     }
