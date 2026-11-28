@@ -57,9 +57,10 @@ if [[ -d "$WINE_SRC" ]]; then
 
   # Inject built PE64 DLLs and Unix .so libraries
   mkdir -p "$WINE_DEST/lib/wine/x86_64-windows" "$WINE_DEST/lib/wine/x86_64-unix"
-  # wine-dlls/setupapi is a forwarding proxy: keep Wine's original under the name it forwards to
+  # wine-dlls/advapi32 & setupapi are forwarding proxies: keep Wine's originals under the names they forward to
+  python3 "$ROOT/wine-dlls/advapi32/rename_original.py" "$WINE_SRC/lib/wine/x86_64-windows/advapi32.dll" "$WINE_DEST/lib/wine/x86_64-windows/advapi3w.dll"
   python3 "$ROOT/wine-dlls/setupapi/rename_original.py" "$WINE_SRC/lib/wine/x86_64-windows/setupapi.dll" "$WINE_DEST/lib/wine/x86_64-windows/setupapw.dll"
-  for name in cudart64_12.dll gpu_info.dll nvinfer_10.dll rc_super_resolution.dll setupapi.dll \
+  for name in advapi32.dll cudart64_12.dll gpu_info.dll nvinfer_10.dll nvml.dll rc_super_resolution.dll setupapi.dll \
     vcomp140.dll vcruntime140_threads.dll wineusb.sys winusb.dll wlanapi.dll; do
     plugin="$BUILD_DIR/wine-plugins/x86_64-windows/$name"
     if [[ -f "$plugin" || "$ALLOW_PARTIAL" != "1" ]]; then

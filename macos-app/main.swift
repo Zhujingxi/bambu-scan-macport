@@ -111,7 +111,7 @@ _ = CLIHandler.handleIfPresent(CommandLine.arguments)
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared
-    app.setActivationPolicy(.regular)
+    app.setActivationPolicy(.accessory)
     let delegate = AppDelegate()
     app.delegate = delegate
     app.run()
