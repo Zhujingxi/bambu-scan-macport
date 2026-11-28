@@ -16,6 +16,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <memory>
+
 static volatile sig_atomic_t g_running = 1;
 static int g_listen_fd = -1;
 
@@ -31,15 +33,15 @@ static void on_signal(int sig) {
 }
 
 typedef struct ClientArgs {
-    BsMetalContext *metal_ctx;
-    int             fd;
+    std::shared_ptr<BsMetalContext> metal_ctx;
+    int                            fd;
 } ClientArgs;
 
 static void *client_thread(void *arg) {
     ClientArgs *ca = (ClientArgs *)arg;
-    BsMetalContext *metal_ctx = ca->metal_ctx;
+    auto metal_ctx = std::move(ca->metal_ctx);
     int fd = ca->fd;
-    free(ca);
+    delete ca;
 
     while (g_running) {
         BsMsgHeader hdr;
@@ -79,7 +81,7 @@ static void *client_thread(void *arg) {
             out_hdr.status = BS_OK;
         } else if (hdr.cmd < 70u) {
             bs_metal_handle_request(
-                metal_ctx,
+                metal_ctx.get(),
                 &hdr,
                 payload,
                 hdr.payload_size,
@@ -188,7 +190,7 @@ int main(int argc, char **argv) {
     }
     g_listen_fd = srv;
 
-    BsMetalContext *metal_ctx = bs_metal_context_create();
+    std::shared_ptr<BsMetalContext> metal_ctx(bs_metal_context_create(), bs_metal_context_destroy);
     if (!metal_ctx) {
         fprintf(stderr, "bambuscan-engine: failed to create Metal context\n");
         close(srv);
@@ -207,21 +209,18 @@ int main(int argc, char **argv) {
             }
             break;
         }
-        ClientArgs *ca = (ClientArgs *)malloc(sizeof(ClientArgs));
+        ClientArgs *ca = new (std::nothrow) ClientArgs{metal_ctx, cfd};
         if (!ca) {
             close(cfd);
             continue;
         }
-        ca->metal_ctx = metal_ctx;
-        ca->fd = cfd;
-
         pthread_t th;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         if (pthread_create(&th, &attr, client_thread, ca) != 0) {
             close(cfd);
-            free(ca);
+            delete ca;
         }
         pthread_attr_destroy(&attr);
     }
@@ -231,6 +230,5 @@ int main(int argc, char **argv) {
         g_listen_fd = -1;
     }
     unlink(sock_path);
-    bs_metal_context_destroy(metal_ctx);
     return 0;
 }

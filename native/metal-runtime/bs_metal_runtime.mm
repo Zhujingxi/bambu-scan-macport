@@ -22,6 +22,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -36,6 +37,8 @@ static double bs_now_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1.0e6;
 }
+
+static constexpr uint64_t bs_compile_budget(uint64_t phys_bytes) { return phys_bytes / 3; }
 
 static uint32_t bs_query_gpu_core_count(void) {
     uint32_t cores = 10u;
@@ -140,7 +143,6 @@ struct BsKernel {
 };
 
 struct BsModule {
-    uint64_t                         module_id;
     id<MTLLibrary>                   library;
     id<MTLBuffer>                    const_buf;
     uint64_t                         const_gpu_va;
@@ -214,6 +216,15 @@ struct BsMetalContext {
     std::unordered_map<uint64_t, BsModule>    modules;
     std::unordered_map<uint64_t, BsKernel>    kernels;
     std::unordered_map<std::string, BsPrecompiledModule> precompiled_modules;
+    std::unordered_set<std::string>            precompiling_modules;
+    pthread_cond_t                            precompile_cv;
+    std::shared_mutex                         compile_lock;
+    std::mutex                                compile_budget_lock;
+    std::condition_variable                   compile_budget_cv;
+    uint64_t                                  compile_budget;
+    uint64_t                                  compile_memory_used = 0;
+    long                                      compile_job_limit;
+    long                                      compile_jobs_running = 0;
     bool                                      precompiled_only = false;
     std::unordered_map<uint64_t, BsStream>    streams;
     std::vector<id<MTLCommandQueue>>           free_stream_queues;
@@ -381,9 +392,16 @@ extern "C" BsMetalContext *bs_metal_context_create(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) return nullptr;
+        dev.shouldMaximizeConcurrentCompilation = YES;
         BsMetalContext *ctx = new BsMetalContext();
         pthread_mutex_init(&ctx->lock, nullptr);
+        pthread_cond_init(&ctx->precompile_cv, nullptr);
         ctx->device = dev;
+        NSProcessInfo *process = [NSProcessInfo processInfo];
+        const char *ram_gb = getenv("BAMBUSCAN_ASSUME_RAM_GB");  // testing only: simulate a smaller Mac
+        ctx->compile_budget = bs_compile_budget(ram_gb ? (uint64_t)atoll(ram_gb) << 30 : process.physicalMemory);
+        ctx->compile_job_limit = std::max<NSUInteger>(1,
+            std::min(process.activeProcessorCount, dev.maximumConcurrentCompilationTaskCount));
         ctx->default_queue = [dev newCommandQueue];
         ctx->shared_event = [dev newSharedEvent];
         ctx->next_shared_event_val = 1;
@@ -446,6 +464,7 @@ extern "C" void bs_metal_context_destroy(BsMetalContext *ctx) {
         ctx->spill_smem_buf = nil;
         ctx->spill_lmem_buf = nil;
         pthread_mutex_unlock(&ctx->lock);
+        pthread_cond_destroy(&ctx->precompile_cv);
         pthread_mutex_destroy(&ctx->lock);
         delete ctx;
     }
@@ -651,15 +670,6 @@ static void bs_compile_vis_fn_unit(
         MTLFunctionDescriptor *cfd = [MTLFunctionDescriptor new];
         cfd.name = fnName;
         cfd.options = MTLFunctionOptionCompileToBinary;
-        if (archive) {
-            @synchronized(archive) {
-                NSError *aerr = nil;
-                if ([archive addFunctionWithDescriptor:cfd library:vlib error:&aerr]) {
-                    archiveDirty = true;
-                    cfd.binaryArchives = @[archive];
-                }
-            }
-        }
         for (int attempt = 0; attempt < 3; ++attempt) {
             ferr = nil;
             bfn = [vlib newFunctionWithDescriptor:cfd error:&ferr];
@@ -667,6 +677,14 @@ static void bs_compile_vis_fn_unit(
             const char *msg = ferr ? ferr.localizedDescription.UTF8String : "";
             if (!strstr(msg, "XPC_ERROR_CONNECTION_INTERRUPTED")) break;
             usleep(250000);
+        }
+        if (bfn && archive) {
+            @synchronized(archive) {
+                NSError *aerr = nil;
+                if ([archive addFunctionWithDescriptor:cfd library:vlib error:&aerr]) {
+                    archiveDirty = true;
+                }
+            }
         }
     }
     if (!bfn) {
@@ -825,6 +843,7 @@ static bool bs_ensure_kernel_pso_locked(BsMetalContext *ctx, BsKernel &k) {
     BsModule &mod = mit->second;
     if (k.unit_idx >= mod.units.size()) return false;
 
+    std::unique_lock compile_lock(ctx->compile_lock);
     NSString *binPath = [NSString stringWithUTF8String:mod.bin_archive_path.c_str()];
     NSURL *binURL = [NSURL fileURLWithPath:binPath];
     BOOL archExisted = [[NSFileManager defaultManager] fileExistsAtPath:binPath];
@@ -878,7 +897,6 @@ static std::string bs_ptx_cache_key(BsMetalContext *ctx, const char *ptx, size_t
 
 // MTLCompilerService peaks at ~0.7 GB RSS per MB of MSL (7 GB for a 10.5 MB unit), so admit compiles by that estimate
 static constexpr uint64_t bs_compile_cost(uint64_t msl_bytes) { return std::max<uint64_t>(256ull << 20, msl_bytes * 717); }
-static constexpr uint64_t bs_compile_budget(uint64_t phys_bytes) { return phys_bytes / 3; }
 static constexpr bool bs_compile_admit(uint64_t used, long running, uint64_t cost, uint64_t budget, long max_jobs) {
     return running == 0 || (running < max_jobs && used + cost <= budget);  // an oversized unit still runs, alone
 }
@@ -889,34 +907,34 @@ static_assert(!bs_compile_admit(bs_compile_cost(5u << 20), 1, bs_compile_cost(3u
 static_assert(bs_compile_admit(bs_compile_cost(11u << 20), 1, bs_compile_cost(11u << 20), bs_compile_budget(64ull << 30), 18), "64 GB: both march_cubes together");
 static_assert(!bs_compile_admit(0, 18, bs_compile_cost(0), bs_compile_budget(64ull << 30), 18), "core cap");
 
-static void bs_compile_budgeted(const std::vector<size_t> &msl_sizes, void (^body)(size_t)) {
-    const char *ram_gb = getenv("BAMBUSCAN_ASSUME_RAM_GB");  // testing only: simulate a smaller Mac
-    uint64_t budget = bs_compile_budget(ram_gb ? (uint64_t)atoll(ram_gb) << 30 : [NSProcessInfo processInfo].physicalMemory);
-    long max_jobs = (long)[NSProcessInfo processInfo].activeProcessorCount;
+static void bs_compile_budgeted(BsMetalContext *ctx, const std::vector<size_t> &msl_sizes, void (^body)(size_t)) {
     std::vector<size_t> order(msl_sizes.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     // Largest first: the slowest units bound the wall time, so start them at t=0
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return msl_sizes[a] > msl_sizes[b]; });
-    struct { std::mutex m; std::condition_variable cv; uint64_t used = 0; long running = 0; } gate;
-    auto *g = &gate;
     auto *p_order = &order;
     auto *p_sizes = &msl_sizes;
-    dispatch_apply(order.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
-        size_t u = (*p_order)[i];
-        uint64_t cost = bs_compile_cost((*p_sizes)[u]);
+    dispatch_apply(order.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t index) {
+        size_t unit = (*p_order)[index];
+        uint64_t cost = bs_compile_cost((*p_sizes)[unit]);
         {
-            std::unique_lock<std::mutex> lk(g->m);
-            g->cv.wait(lk, [&] { return bs_compile_admit(g->used, g->running, cost, budget, max_jobs); });
-            g->used += cost;
-            g->running++;
+            std::unique_lock lock(ctx->compile_budget_lock);
+            ctx->compile_budget_cv.wait(lock, [&] {
+                return bs_compile_admit(ctx->compile_memory_used, ctx->compile_jobs_running,
+                                        cost, ctx->compile_budget, ctx->compile_job_limit);
+            });
+            ctx->compile_memory_used += cost;
+            ctx->compile_jobs_running++;
         }
-        body(u);
+        @autoreleasepool {
+            body(unit);
+        }
         {
-            std::lock_guard<std::mutex> lk(g->m);
-            g->used -= cost;
-            g->running--;
+            std::lock_guard lock(ctx->compile_budget_lock);
+            ctx->compile_memory_used -= cost;
+            ctx->compile_jobs_running--;
         }
-        g->cv.notify_all();
+        ctx->compile_budget_cv.notify_all();
     });
 }
 
@@ -924,7 +942,6 @@ static int bs_compile_module_metal(
     BsMetalContext *ctx,
     const char     *ptx_src,
     size_t          ptx_len,
-    uint64_t        module_id,
     bool            bypass_cache,
     bool            eager_pso,
     BsModule       *out_mod,
@@ -1004,14 +1021,11 @@ static int bs_compile_module_metal(
     }
 
     out_kernels->clear();
-    std::vector<uint64_t> handles;
     std::vector<BsKernel> staged(ptx_res->kernel_count);
     uint32_t spilled_cnt = 0;
     for (uint32_t i = 0; i < ptx_res->kernel_count; ++i) {
         const PtxKernelInfo &ki = ptx_res->kernels[i];
         BsKernel &k = staged[i];
-        k.handle = ctx->next_kernel_handle++;
-        k.module_id = module_id;
         k.unit_idx = 0;
         k.name = ki.name ? ki.name : "";
         k.msl_name = ki.msl_name ? ki.msl_name : "";
@@ -1025,7 +1039,6 @@ static int bs_compile_module_metal(
         k.uses_locks = ki.uses_locks;
         k.compile_ok = ki.compile_ok;
         if (k.spilled_shared_bytes > 0) spilled_cnt++;
-        handles.push_back(k.handle);
     }
     if (out_spilled_kernels) *out_spilled_kernels = spilled_cnt;
 
@@ -1148,16 +1161,14 @@ static int bs_compile_module_metal(
             auto *p_vhit = &v_hit;
             auto *p_vdirty = &v_dirty;
             auto *p_verr = &v_err;
-            bs_compile_budgeted(v_sizes, ^(size_t vi) {
-                @autoreleasepool {
-                    bool vh = (archiveExisted != NO);
-                    bool vd = false;
-                    std::string ve;
-                    bs_compile_vis_fn_unit(ctx->device, (*p_vfns)[vi], archive, archiveExisted != NO, bypass_cache, vh, vd, ve);
-                    (*p_vhit)[vi] = vh ? 1 : 0;
-                    (*p_vdirty)[vi] = vd ? 1 : 0;
-                    (*p_verr)[vi] = std::move(ve);
-                }
+            bs_compile_budgeted(ctx, v_sizes, ^(size_t vi) {
+                bool vh = (archiveExisted != NO);
+                bool vd = false;
+                std::string ve;
+                bs_compile_vis_fn_unit(ctx->device, (*p_vfns)[vi], archive, archiveExisted != NO, bypass_cache, vh, vd, ve);
+                (*p_vhit)[vi] = vh ? 1 : 0;
+                (*p_vdirty)[vi] = vd ? 1 : 0;
+                (*p_verr)[vi] = std::move(ve);
             });
             for (size_t vi = 0; vi < vcount; ++vi) {
                 if (!v_hit[vi]) hit = false;
@@ -1182,21 +1193,19 @@ static int bs_compile_module_metal(
 
         std::vector<size_t> u_sizes;
         for (const auto &u : units) u_sizes.push_back(u.msl_source.size());
-        bs_compile_budgeted(u_sizes, ^(size_t u) {
-            @autoreleasepool {
-                std::vector<BsKernel *> ptrs;
-                ptrs.reserve((*p_uk)[u].size());
-                for (uint32_t ki : (*p_uk)[u]) {
-                    ptrs.push_back(&(*p_staged)[ki]);
-                }
-                bool uh = (archiveExisted != NO);
-                bool ud = false;
-                std::string ue;
-                bs_compile_unit_psos(ctx->device, (*p_units)[u], *p_vfns, ptrs, archive, archiveExisted != NO, bypass_cache, uh, ud, ue);
-                (*p_uhit)[u] = uh ? 1 : 0;
-                (*p_udirty)[u] = ud ? 1 : 0;
-                (*p_uerr)[u] = std::move(ue);
+        bs_compile_budgeted(ctx, u_sizes, ^(size_t u) {
+            std::vector<BsKernel *> ptrs;
+            ptrs.reserve((*p_uk)[u].size());
+            for (uint32_t ki : (*p_uk)[u]) {
+                ptrs.push_back(&(*p_staged)[ki]);
             }
+            bool uh = (archiveExisted != NO);
+            bool ud = false;
+            std::string ue;
+            bs_compile_unit_psos(ctx->device, (*p_units)[u], *p_vfns, ptrs, archive, archiveExisted != NO, bypass_cache, uh, ud, ue);
+            (*p_uhit)[u] = uh ? 1 : 0;
+            (*p_udirty)[u] = ud ? 1 : 0;
+            (*p_uerr)[u] = std::move(ue);
         });
 
         for (size_t u = 0; u < ucount; ++u) {
@@ -1218,7 +1227,6 @@ static int bs_compile_module_metal(
     if (out_cache_hit) *out_cache_hit = hit;
 
     *out_kernels = std::move(staged);
-    out_mod->module_id = module_id;
     out_mod->library = firstLib;
     out_mod->const_buf = constBuf;
     out_mod->const_gpu_va = constBuf ? constBuf.gpuAddress : 0;
@@ -1228,22 +1236,34 @@ static int bs_compile_module_metal(
     out_mod->vis_fn_index = std::move(vis_fn_index);
     out_mod->units = std::move(units);
     out_mod->symbols = std::move(syms);
-    out_mod->kernel_handles = std::move(handles);
 
     ptx2msl_free_result(ptx_res);
     return BS_OK;
 }
 
-static int bs_precompile_module_locked(BsMetalContext *ctx, const std::string &ptx) {
+static int bs_precompile_module(BsMetalContext *ctx, const std::string &ptx) {
     std::string key = bs_ptx_cache_key(ctx, ptx.data(), ptx.size());
-    if (ctx->precompiled_modules.count(key)) return BS_OK;
-    if (ctx->precompiled_only) return BS_ERR_NOT_SUPPORTED;
+    pthread_mutex_lock(&ctx->lock);
+    while (ctx->precompiling_modules.count(key)) {
+        pthread_cond_wait(&ctx->precompile_cv, &ctx->lock);
+    }
+    bool prepared = ctx->precompiled_modules.count(key) != 0;
+    if (prepared || ctx->precompiled_only) {
+        pthread_mutex_unlock(&ctx->lock);
+        return prepared ? BS_OK : BS_ERR_NOT_SUPPORTED;
+    }
+    ctx->precompiling_modules.insert(key);
+    pthread_mutex_unlock(&ctx->lock);
 
     BsModule mod;
     std::vector<BsKernel> kernels;
     std::string diag;
-    int rc = bs_compile_module_metal(ctx, ptx.c_str(), ptx.size(), 0, false, true,
+    int rc;
+    {
+        std::shared_lock compile_lock(ctx->compile_lock);
+        rc = bs_compile_module_metal(ctx, ptx.c_str(), ptx.size(), false, true,
                                      &mod, &kernels, &diag, nullptr, nullptr, nullptr, nullptr);
+    }
     if (rc == BS_OK && std::any_of(kernels.begin(), kernels.end(), [](const BsKernel &kernel) {
         return !kernel.pso || !kernel.compile_ok;
     })) {
@@ -1251,16 +1271,20 @@ static int bs_precompile_module_locked(BsMetalContext *ctx, const std::string &p
     }
     if (rc != BS_OK) {
         fprintf(stderr, "CUDA precompile failed for %s (status %d): %s\n", key.c_str(), rc, diag.c_str());
-        return rc;
     }
-
-    ctx->precompiled_modules.emplace(std::move(key),
-        BsPrecompiledModule{mod.const_buf, std::move(mod.symbols), std::move(kernels)});
-    return BS_OK;
+    pthread_mutex_lock(&ctx->lock);
+    if (rc == BS_OK) {
+        ctx->precompiled_modules.emplace(key,
+            BsPrecompiledModule{mod.const_buf, std::move(mod.symbols), std::move(kernels)});
+    }
+    ctx->precompiling_modules.erase(key);
+    pthread_cond_broadcast(&ctx->precompile_cv);
+    pthread_mutex_unlock(&ctx->lock);
+    return rc;
 }
 
 static int bs_load_precompiled_module_locked(
-    BsMetalContext *ctx, const std::string &ptx, uint64_t id, BsModule &mod,
+    BsMetalContext *ctx, const std::string &ptx, BsModule &mod,
     std::vector<BsKernel> &kernels, std::string &diag
 ) {
     std::string key = bs_ptx_cache_key(ctx, ptx.data(), ptx.size());
@@ -1273,7 +1297,6 @@ static int bs_load_precompiled_module_locked(
 
     const BsPrecompiledModule &prepared = found->second;
     mod = {};
-    mod.module_id = id;
     if (prepared.const_buf) {
         mod.const_buf = [ctx->device newBufferWithBytes:prepared.const_buf.contents
                                                 length:prepared.const_buf.length
@@ -1287,11 +1310,6 @@ static int bs_load_precompiled_module_locked(
     }
     mod.symbols = prepared.symbols;
     kernels = prepared.kernels;
-    for (auto &kernel : kernels) {
-        kernel.module_id = id;
-        kernel.handle = ctx->next_kernel_handle++;
-        mod.kernel_handles.push_back(kernel.handle);
-    }
     return BS_OK;
 }
 
@@ -1320,9 +1338,18 @@ extern "C" int bs_metal_handle_request(
     *out_fd = -1;
 
     @autoreleasepool {
-        pthread_mutex_lock(&ctx->lock);
         uint32_t cmd = hdr->cmd;
 
+        if (cmd == BS_CMD_PRECOMPILE_MODULE) {
+            int rc = BS_ERR_INVALID_ARGUMENT;
+            if (payload_len && !memchr(payload, '\0', payload_len)) {
+                rc = bs_precompile_module(ctx, std::string((const char *)payload, payload_len));
+            }
+            bs_make_resp_hdr(hdr, out_hdr, rc, 0);
+            return 0;
+        }
+
+        pthread_mutex_lock(&ctx->lock);
         if (cmd == BS_CMD_PING) {
             bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
             pthread_mutex_unlock(&ctx->lock);
@@ -1396,18 +1423,9 @@ extern "C" int bs_metal_handle_request(
             return 0;
         }
 
-        if (cmd == BS_CMD_PRECOMPILE_MODULE) {
-            int rc = BS_ERR_INVALID_ARGUMENT;
-            if (payload_len && !memchr(payload, '\0', payload_len)) {
-                rc = bs_precompile_module_locked(ctx, std::string((const char *)payload, payload_len));
-            }
-            bs_make_resp_hdr(hdr, out_hdr, rc, 0);
-            pthread_mutex_unlock(&ctx->lock);
-            return 0;
-        }
-
         if (cmd == BS_CMD_FINISH_PRECOMPILE) {
             bool ready = !payload_len && !ctx->precompiled_modules.empty() &&
+                         ctx->precompiling_modules.empty() &&
                          (ctx->precompiled_only || ctx->modules.empty());
             if (ready) ctx->precompiled_only = true;
             bs_make_resp_hdr(hdr, out_hdr, ready ? BS_OK : BS_ERR_INVALID_ARGUMENT, 0);
@@ -1451,11 +1469,15 @@ extern "C" int bs_metal_handle_request(
             BsModule mod;
             std::vector<BsKernel> kerns;
             std::string diag;
-            int rc = ctx->precompiled_only
-                ? bs_load_precompiled_module_locked(ctx, ptx_copy, req->module_id, mod, kerns, diag)
-                : bs_compile_module_metal(
-                    ctx, ptx_copy.c_str(), ptx_copy.size(), req->module_id, false, false,
+            int rc;
+            if (ctx->precompiled_only) {
+                rc = bs_load_precompiled_module_locked(ctx, ptx_copy, mod, kerns, diag);
+            } else {
+                std::unique_lock compile_lock(ctx->compile_lock);
+                rc = bs_compile_module_metal(
+                    ctx, ptx_copy.c_str(), ptx_copy.size(), false, false,
                     &mod, &kerns, &diag, nullptr, nullptr, nullptr, nullptr);
+            }
             if (rc != BS_OK) {
                 uint32_t dlen = (uint32_t)(diag.size() + 1);
                 uint8_t *rbuf = (uint8_t *)calloc(1, sizeof(BsRegisterModuleResp) + dlen);
@@ -1468,12 +1490,15 @@ extern "C" int bs_metal_handle_request(
                 return 0;
             }
 
-            ctx->modules[mod.module_id] = std::move(mod);
             size_t total_resp_sz = sizeof(BsRegisterModuleResp);
-            for (const auto &k : kerns) {
+            for (auto &k : kerns) {
+                k.module_id = req->module_id;
+                k.handle = ctx->next_kernel_handle++;
+                mod.kernel_handles.push_back(k.handle);
                 ctx->kernels[k.handle] = k;
                 total_resp_sz += sizeof(BsKernelInfo) + bs_align_up_64(k.name.size() + 1, 8);
             }
+            ctx->modules[req->module_id] = std::move(mod);
             uint8_t *rbuf = (uint8_t *)calloc(1, total_resp_sz);
             BsRegisterModuleResp *r = (BsRegisterModuleResp *)rbuf;
             r->const_gpu_va = ctx->modules[req->module_id].const_gpu_va;
@@ -2195,9 +2220,13 @@ extern "C" int bs_metal_compile_ptx_benchmark_ex(
         std::vector<BsKernel> kerns;
         std::string diag;
         bool hit = false;
-        int rc = bs_compile_module_metal(
-            ctx, ptx_src, ptx_len, 999999, bypass_cache, true,
-            &mod, &kerns, &diag, out_ptx2msl_ms, out_mtl_ms, &hit, out_spilled_count);
+        int rc;
+        {
+            std::unique_lock compile_lock(ctx->compile_lock);
+            rc = bs_compile_module_metal(
+                ctx, ptx_src, ptx_len, bypass_cache, true,
+                &mod, &kerns, &diag, out_ptx2msl_ms, out_mtl_ms, &hit, out_spilled_count);
+        }
         uint32_t ok_cnt = 0;
         for (const auto &k : kerns) {
             if (k.compile_ok) ok_cnt++;

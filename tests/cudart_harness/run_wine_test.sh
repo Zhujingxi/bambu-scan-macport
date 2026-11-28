@@ -46,6 +46,7 @@ if [[ "${1:-}" == "--precompiled" ]]; then
     export BAMBUSCAN_REQUIRE_PRECOMPILED=1
     mkdir -p "$TMP_WINE_DIR/ptx/harness"
     "$WINE_BIN" "$ROOT/build/tests/cudart_test.exe" --dump-ptx | tr -d '\r' > "$TMP_WINE_DIR/ptx/harness/test.ptx"
+    cp "$TMP_WINE_DIR/ptx/harness/test.ptx" "$TMP_WINE_DIR/ptx/harness/duplicate.ptx"
     "$ROOT/build/metal-runtime/bambuscan-ptx-compile" \
         --ptx-dir "$TMP_WINE_DIR/ptx" --engine-socket "$SOCK"
 fi

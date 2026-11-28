@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -236,26 +237,48 @@ static void collect_ptx_from_app_dir(const std::string &app_dir, std::vector<Ptx
     }
 }
 
-static int precompile_for_engine(const std::string &socket, const std::vector<PtxItem> &items) {
+static int precompile_for_engine(const std::string &socket, std::vector<PtxItem> &items) {
     setenv("BAMBUSCAN_ENGINE_SOCK", socket.c_str(), 1);
     setenv("BAMBUSCAN_REQUIRE_PRECOMPILED", "1", 1);
+    std::stable_sort(items.begin(), items.end(), [](const PtxItem &lhs, const PtxItem &rhs) {
+        return lhs.ptx_text.size() > rhs.ptx_text.size();
+    });
+
+    uint64_t memory_slots = NSProcessInfo.processInfo.physicalMemory / (8ull * 1024 * 1024 * 1024);
+    size_t workers = std::min({items.size(), size_t(8), size_t(std::max<uint64_t>(1, memory_slots))});
+    std::atomic<size_t> next{0};
+    std::atomic<bool> failed{false};
+    auto prepare = [&] {
+        BsIpcClient client = {PTHREAD_MUTEX_INITIALIZER, -1, 0};
+        while (!failed.load()) {
+            size_t index = next.fetch_add(1);
+            if (index >= items.size()) break;
+            const auto &item = items[index];
+            printf("Preparing %s/%s\n", item.dll_name.c_str(), item.mod_name.c_str());
+            fflush(stdout);
+            uint32_t status = BS_ERR_IO;
+            int rc = bs_ipc_call(&client, BS_CMD_PRECOMPILE_MODULE, item.ptx_text.data(),
+                                 (uint32_t)item.ptx_text.size(), &status, nullptr, nullptr, nullptr);
+            if (rc != 0 || status != BS_OK) {
+                fprintf(stderr, "CUDA precompile failed for %s/%s (status %u). See engine.log.\n",
+                        item.dll_name.c_str(), item.mod_name.c_str(), status);
+                failed.store(true);
+            }
+        }
+        if (client.fd >= 0) close(client.fd);
+        pthread_mutex_destroy(&client.lock);
+    };
+    dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t) {
+        prepare();
+    });
+    if (failed.load()) return 2;
+
     BsIpcClient client = {PTHREAD_MUTEX_INITIALIZER, -1, 0};
     uint32_t status = BS_ERR_IO;
-    for (const auto &item : items) {
-        printf("Preparing %s/%s\n", item.dll_name.c_str(), item.mod_name.c_str());
-        fflush(stdout);
-        int rc = bs_ipc_call(&client, BS_CMD_PRECOMPILE_MODULE, item.ptx_text.data(),
-                             (uint32_t)item.ptx_text.size(), &status, nullptr, nullptr, nullptr);
-        if (rc != 0 || status != BS_OK) {
-            fprintf(stderr, "CUDA precompile failed for %s/%s (status %u). See engine.log.\n",
-                    item.dll_name.c_str(), item.mod_name.c_str(), status);
-            if (client.fd >= 0) close(client.fd);
-            return 2;
-        }
-    }
     int rc = bs_ipc_call(&client, BS_CMD_FINISH_PRECOMPILE, nullptr, 0,
                          &status, nullptr, nullptr, nullptr);
     if (client.fd >= 0) close(client.fd);
+    pthread_mutex_destroy(&client.lock);
     if (rc != 0 || status != BS_OK) {
         fprintf(stderr, "Could not enable precompiled-only CUDA mode (status %u).\n", status);
         return 2;

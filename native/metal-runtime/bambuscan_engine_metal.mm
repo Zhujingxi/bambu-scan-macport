@@ -11,19 +11,21 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <memory>
+
 static volatile sig_atomic_t g_running = 1;
 static void on_sig(int) { g_running = 0; }
 
 struct ClientArgs {
-    BsMetalContext *ctx;
-    int             fd;
+    std::shared_ptr<BsMetalContext> ctx;
+    int                            fd;
 };
 
 static void *client_thread(void *arg) {
     ClientArgs *ca = (ClientArgs *)arg;
-    BsMetalContext *ctx = ca->ctx;
+    auto ctx = std::move(ca->ctx);
     int fd = ca->fd;
-    free(ca);
+    delete ca;
 
     while (g_running) {
         BsMsgHeader hdr;
@@ -40,7 +42,7 @@ static void *client_thread(void *arg) {
         BsMsgHeader out_hdr;
         uint8_t *out_payload = nullptr;
         int out_fd = -1;
-        bs_metal_handle_request(ctx, &hdr, payload, hdr.payload_size, &out_hdr, &out_payload, &out_fd);
+        bs_metal_handle_request(ctx.get(), &hdr, payload, hdr.payload_size, &out_hdr, &out_payload, &out_fd);
         free(payload);
 
         int rc = bs_metal_send_response(fd, &out_hdr, out_payload, out_fd);
@@ -94,7 +96,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    BsMetalContext *ctx = bs_metal_context_create();
+    std::shared_ptr<BsMetalContext> ctx(bs_metal_context_create(), bs_metal_context_destroy);
     if (!ctx) {
         fprintf(stderr, "Failed to create Metal context\n");
         close(srv);
@@ -108,16 +110,21 @@ int main(int argc, char **argv) {
             if (errno == EINTR) continue;
             break;
         }
-        ClientArgs *ca = (ClientArgs *)malloc(sizeof(ClientArgs));
-        ca->ctx = ctx;
-        ca->fd = cfd;
+        ClientArgs *ca = new (std::nothrow) ClientArgs{ctx, cfd};
+        if (!ca) {
+            close(cfd);
+            continue;
+        }
         pthread_t th;
-        pthread_create(&th, nullptr, client_thread, ca);
-        pthread_detach(th);
+        if (pthread_create(&th, nullptr, client_thread, ca) == 0) {
+            pthread_detach(th);
+        } else {
+            close(cfd);
+            delete ca;
+        }
     }
 
     close(srv);
     unlink(sock_path);
-    bs_metal_context_destroy(ctx);
     return 0;
 }
