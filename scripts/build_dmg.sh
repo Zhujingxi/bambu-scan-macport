@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="0.1.0"
-APP_NAME="Bambu Scan.app"
+APP_NAME="Bambu Scan (macport).app"
 DIST_DIR="$ROOT/dist"
 BUILD_DIR="$ROOT/build"
 APP_DIR="$DIST_DIR/$APP_NAME"
@@ -50,6 +50,7 @@ if [[ -d "$WINE_SRC" ]]; then
   echo "==> Bundling and trimming Wine runtime from $WINE_SRC"
   WINE_DEST="$APP_DIR/Contents/Resources/wine"
   ditto "$WINE_SRC" "$WINE_DEST"
+  cp -f "$ROOT/packaging/WINE_NOTICE.txt" "$WINE_DEST/"
 
   # Remove optional Wine installers and any graphics overrides in the source runtime.
   rm -rf "$WINE_DEST/share/wine/gecko" "$WINE_DEST/share/wine/mono" "$WINE_DEST/mesa" "$WINE_DEST/mesa-zink" "$WINE_DEST/mesa-kk"
@@ -139,7 +140,7 @@ ditto "$APP_DIR" "$DMG_STAGE/$APP_NAME"
 ln -s /Applications "$DMG_STAGE/Applications"
 rm -f "$DMG_PATH"
 hdiutil create \
-  -volname "Bambu Scan $VERSION" \
+  -volname "Bambu Scan (macport) $VERSION" \
   -srcfolder "$DMG_STAGE" \
   -ov \
   -format UDZO \
