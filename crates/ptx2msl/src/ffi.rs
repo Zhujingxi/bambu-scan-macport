@@ -183,6 +183,14 @@ fn compiled_to_c(c: CompiledModule) -> *mut PtxModuleResult {
 
 #[no_mangle]
 pub unsafe extern "C" fn ptx2msl_compile_module(ptx_source: *const c_char) -> *mut PtxModuleResult {
+    ptx2msl_compile_module_cached(ptx_source, ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ptx2msl_compile_module_cached(
+    ptx_source: *const c_char,
+    msl_path: *const c_char,
+) -> *mut PtxModuleResult {
     if ptx_source.is_null() {
         return make_error_result("null ptx_source pointer".to_string());
     }
@@ -191,8 +199,21 @@ pub unsafe extern "C" fn ptx2msl_compile_module(ptx_source: *const c_char) -> *m
         Ok(s) => s,
         Err(e) => return make_error_result(format!("invalid UTF-8 PTX input: {e}")),
     };
+    let cache_path = (!msl_path.is_null())
+        .then(|| CStr::from_ptr(msl_path).to_str().ok())
+        .flatten()
+        .map(std::path::Path::new);
+    if let Some(module) = cache_path.and_then(crate::translation_cache::load) {
+        return compiled_to_c(module);
+    }
     match parse_ptx(src) {
-        Ok(module) => compiled_to_c(compile_module(&module)),
+        Ok(module) => {
+            let compiled = compile_module(&module);
+            if let Some(path) = cache_path.filter(|_| compiled.ok) {
+                let _ = crate::translation_cache::store(path, &compiled);
+            }
+            compiled_to_c(compiled)
+        }
         Err(e) => make_error_result(e),
     }
 }
