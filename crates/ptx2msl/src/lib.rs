@@ -4,6 +4,7 @@ pub mod emit;
 pub mod ffi;
 pub mod parser;
 pub mod soft_fp64;
+mod translation_cache;
 
 pub use emit::{compile_module, CompiledKernel, CompiledModule, CompiledParam, CompiledSymbol};
 pub use parser::parse_ptx;
