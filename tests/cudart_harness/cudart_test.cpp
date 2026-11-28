@@ -625,6 +625,27 @@ int main() {
     printf("3. UVA interior struct + Soft-FP64 max_err = %.3e\n", max_err);
     if (!(max_err < 1e-12)) { fprintf(stderr, "Soft-FP64 accuracy check failed!\n"); return 1; }
 
+    // Print-only latency, no assertions: timings depend on the machine and on BAMBUSCAN_GPU_KEEPWARM
+    for (DWORD gap_ms : {0u, 3u}) {
+        double total_us = 0.0;
+        for (int i = 0; i < 500; ++i) {
+            if (gap_ms) Sleep(gap_ms);
+            auto tl0 = std::chrono::steady_clock::now();
+            CHECK(cudaLaunchKernel((const void *)&stub_uva_fp64, dim3(1), dim3(64), args1, 0, nullptr));
+            CHECK(cudaDeviceSynchronize());
+            total_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tl0).count();
+        }
+        printf("   Latency launch + device sync (%lu ms gap) = %.1f us\n", (unsigned long)gap_ms, total_us / 500);
+    }
+    auto ts0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 500; ++i) {
+        void *stream = nullptr;
+        CHECK(cudaStreamCreate(&stream));
+        CHECK(cudaStreamDestroy(stream));
+    }
+    printf("   Latency stream create + destroy = %.1f us\n",
+           std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ts0).count() / 500);
+
     // Test 4: Shared Memory 16x16 MatMul
     const uint32_t M = 16;
     float *dA = nullptr, *dB = nullptr, *dC = nullptr;
