@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "bs_metal_server.h"
+#include "../../include/bambuscan_unix_ipc.h"
 
 #include <dirent.h>
 #include <stdio.h>
@@ -212,7 +213,7 @@ static void collect_ptx_from_app_dir(const std::string &app_dir, std::vector<Ptx
                             }
                         }
                     } else if ((flags & 0x1000ull) == 0) {
-                        decoded.assign((const char *)payload, (size_t)padded_sz);
+                        decoded.assign((const char *)payload, strnlen((const char *)payload, (size_t)padded_sz));
                     }
                     while (!decoded.empty() && decoded.back() == '\0') decoded.pop_back();
                     if (!decoded.empty() && decoded.find(".version ") != std::string::npos) {
@@ -235,6 +236,34 @@ static void collect_ptx_from_app_dir(const std::string &app_dir, std::vector<Ptx
     }
 }
 
+static int precompile_for_engine(const std::string &socket, const std::vector<PtxItem> &items) {
+    setenv("BAMBUSCAN_ENGINE_SOCK", socket.c_str(), 1);
+    setenv("BAMBUSCAN_REQUIRE_PRECOMPILED", "1", 1);
+    BsIpcClient client = {PTHREAD_MUTEX_INITIALIZER, -1, 0};
+    uint32_t status = BS_ERR_IO;
+    for (const auto &item : items) {
+        printf("Preparing %s/%s\n", item.dll_name.c_str(), item.mod_name.c_str());
+        fflush(stdout);
+        int rc = bs_ipc_call(&client, BS_CMD_PRECOMPILE_MODULE, item.ptx_text.data(),
+                             (uint32_t)item.ptx_text.size(), &status, nullptr, nullptr, nullptr);
+        if (rc != 0 || status != BS_OK) {
+            fprintf(stderr, "CUDA precompile failed for %s/%s (status %u). See engine.log.\n",
+                    item.dll_name.c_str(), item.mod_name.c_str(), status);
+            if (client.fd >= 0) close(client.fd);
+            return 2;
+        }
+    }
+    int rc = bs_ipc_call(&client, BS_CMD_FINISH_PRECOMPILE, nullptr, 0,
+                         &status, nullptr, nullptr, nullptr);
+    if (client.fd >= 0) close(client.fd);
+    if (rc != 0 || status != BS_OK) {
+        fprintf(stderr, "Could not enable precompiled-only CUDA mode (status %u).\n", status);
+        return 2;
+    }
+    printf("Prepared %zu CUDA modules; engine is ready.\n", items.size());
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *home = getenv("HOME");
     if (!home) home = "/tmp";
@@ -243,6 +272,7 @@ int main(int argc, char **argv) {
     std::string cache_dir = "";
     std::string report_path = "";
     std::string filter_sub = "";
+    std::string engine_socket;
     bool skip_warm = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -256,6 +286,8 @@ int main(int argc, char **argv) {
             report_path = argv[++i];
         } else if (strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
             filter_sub = argv[++i];
+        } else if (strcmp(argv[i], "--engine-socket") == 0 && i + 1 < argc) {
+            engine_socket = argv[++i];
         } else if (strcmp(argv[i], "--no-warm") == 0) {
             skip_warm = true;
         }
@@ -263,12 +295,6 @@ int main(int argc, char **argv) {
 
     if (!cache_dir.empty()) {
         setenv("BAMBUSCAN_METAL_CACHE", cache_dir.c_str(), 1);
-    }
-
-    BsMetalContext *ctx = bs_metal_context_create();
-    if (!ctx) {
-        fprintf(stderr, "Failed to create Metal context\n");
-        return 1;
     }
 
     std::vector<PtxItem> items;
@@ -292,7 +318,14 @@ int main(int argc, char **argv) {
     if (items.empty()) {
         fprintf(stderr, "No canonical PTX modules found in %s\n",
                 !app_dir.empty() ? app_dir.c_str() : ptx_dir.c_str());
-        bs_metal_context_destroy(ctx);
+        return 1;
+    }
+
+    if (!engine_socket.empty()) return precompile_for_engine(engine_socket, items);
+
+    BsMetalContext *ctx = bs_metal_context_create();
+    if (!ctx) {
+        fprintf(stderr, "Failed to create Metal context\n");
         return 1;
     }
 
