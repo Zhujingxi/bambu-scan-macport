@@ -125,7 +125,8 @@ if [[ -d "$ROOT/wine-dlls" ]]; then
     for dll in \
       "$sub"/*.dll \
       "$sub"/build/*.dll \
-      "$sub"/build/x86_64-windows/*.dll
+      "$sub"/build/x86_64-windows/*.dll \
+      "$sub"/build/x86_64-windows/*.sys
     do
       if [[ -f "$dll" ]]; then
         cp -f "$dll" "$WINE_PLUGINS_DIR/x86_64-windows/"

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Metal
 
 @_silgen_name("bs_wlan_server_start")
 private func bs_wlan_server_start(_ path: UnsafePointer<CChar>) -> Int32
@@ -72,6 +73,19 @@ final class WineManager: @unchecked Sendable {
         if let engineURL = paths.bundledEngineURL() {
             env["BAMBUSCAN_ENGINE_BIN"] = engineURL.path
         }
+        // Wine's DXGI reports a 1280 MiB fake card; Bambu Scan stops scans when GPU usage nears that, so report
+        // the unified memory Metal actually lets the GPU use
+        if env["WINE_D3D_CONFIG"] == nil, let gpu = MTLCreateSystemDefaultDevice() {
+            env["WINE_D3D_CONFIG"] = "VideoMemorySize=\(gpu.recommendedMaxWorkingSetSize >> 20)"
+        }
+        if bundledMesaDir?.lastPathComponent == "mesa-zink" {
+            // zink derives GL 2.1 on MoltenVK (no geometry shaders); mesa-zink emulates the ones SceneRenderer uses
+            env["MESA_GL_VERSION_OVERRIDE"] = "4.6"
+            env["MESA_GLSL_VERSION_OVERRIDE"] = "460"
+            // native-macOS zink sets this through the MoltenVK API, which Wine's Vulkan does not expose
+            env["MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE"] = "1"
+            env["MVK_CONFIG_LOG_LEVEL"] = env["MVK_CONFIG_LOG_LEVEL"] ?? "1"
+        }
         return env
     }
 
@@ -110,19 +124,24 @@ final class WineManager: @unchecked Sendable {
             if let wineserver = paths.wineserverBinaryURL() {
                 _ = try? runAndCapture(executable: wineserver, arguments: ["-w"], environment: bootEnv, workingDirectory: paths.winePrefixDir)
             }
+            // wineusb.sys must be in place before applyRegistryOverrides starts its service
+            try syncBundledBuiltinDLLs()
             try applyRegistryOverrides(wineURL: wineURL)
             try Data("initialized\n".utf8).write(to: initMarker, options: .atomic)
         } else {
-            // Ensure registry overrides remain intact if user.reg lacks our entries
+            try syncBundledBuiltinDLLs()
+            // Ensure registry overrides remain intact if user.reg / system.reg lack our entries
+            let systemText = (try? String(contentsOf: systemReg, encoding: .utf8)) ?? ""
             if let regText = try? String(contentsOf: userReg, encoding: .utf8),
                (!regText.contains("\"cudart64_12\"=\"builtin\"")
                 || !regText.contains("\"gpu_info\"=\"builtin\"")
-                || !regText.contains("\"Personal\"=\"E:\\\\\"")) {
+                || !regText.contains("\"Personal\"=\"E:\\\\\"")
+                || !regText.contains("\"RetinaMode\"=\"y\"")
+                || !systemText.contains("[System\\\\ControlSet001\\\\Services\\\\wineusb]")) {
                 try applyRegistryOverrides(wineURL: wineURL)
             }
         }
 
-        try syncBundledBuiltinDLLs()
         try applyFilesystemHygiene()
     }
 
@@ -187,11 +206,28 @@ final class WineManager: @unchecked Sendable {
         "gpu_info"="builtin"
         "vcruntime140_threads"="builtin"
 
+        [HKEY_CURRENT_USER\\Software\\Wine\\Mac Driver]
+        "RetinaMode"="y"
+
+        [HKEY_CURRENT_USER\\Control Panel\\Desktop]
+        "LogPixels"=dword:000000c0
+
         [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders]
         "Personal"="E:\\\\"
 
         [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders]
         "Personal"="E:\\\\"
+
+        [HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\wineusb]
+        "Type"=dword:00000001
+        "Start"=dword:00000003
+        "ErrorControl"=dword:00000001
+        "Group"="WinePlugPlay"
+        "DisplayName"="Wine USB bus"
+        "ImagePath"="C:\\\\windows\\\\system32\\\\drivers\\\\wineusb.sys"
+
+        [HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Enum\\ROOT\\WINE\\WINEUSB]
+        "Service"="wineusb"
 
         """
         let tempReg = paths.runDir.appendingPathComponent("bambuscan-overrides.reg")
@@ -207,6 +243,11 @@ final class WineManager: @unchecked Sendable {
         )
         if rc != 0 {
             throw WineManagerError.registrySetupFailed(rc, out)
+        }
+        // services.exe reads its service list only at session start, so this session cannot start the
+        // new wineusb service; end it so the app's launch boots a session that autostarts the driver.
+        if let wineserver = paths.wineserverBinaryURL() {
+            _ = try? runAndCapture(executable: wineserver, arguments: ["-w"], environment: env, workingDirectory: paths.winePrefixDir)
         }
     }
 
@@ -349,16 +390,33 @@ final class WineManager: @unchecked Sendable {
                 "nvinfer_10.dll",
                 "gpu_info.dll",
                 "vcruntime140_threads.dll",
+                "vcomp140.dll",
+                "winusb.dll",
+                "setupapi.dll",
+                "setupapw.dll",
             ],
             from: peDir,
             to: sys32
         )
+        try syncFiles(["wineusb.sys"], from: peDir, to: sys32.appendingPathComponent("drivers", isDirectory: true))
     }
 
-    /// Copies bundled Mesa llvmpipe (OpenGL 4.6) next to `Bambu Scan.exe`: macOS OpenGL stops at 4.1 and
-    /// SceneRenderer's GLSL 440-460 shaders draw nothing there. `opengl32=n,b` loads it, else Wine's builtin.
+    /// Mesa build for `Bambu Scan.exe`: macOS OpenGL stops at 4.1 and SceneRenderer's GLSL 440-460 shaders
+    /// draw nothing there. `mesa-zink` (wine-dlls/mesa-zink) renders on the GPU through MoltenVK; `mesa` is
+    /// llvmpipe on the CPU, kept as the fallback (`BAMBUSCAN_GL=llvmpipe`).
+    private var bundledMesaDir: URL? {
+        guard let wine = paths.bundledWineRootURL() else { return nil }
+        let zink = wine.appendingPathComponent("mesa-zink", isDirectory: true)
+        if ProcessInfo.processInfo.environment["BAMBUSCAN_GL"] != "llvmpipe",
+           FileManager.default.fileExists(atPath: zink.appendingPathComponent("libgallium_wgl.dll").path) {
+            return zink
+        }
+        return wine.appendingPathComponent("mesa", isDirectory: true)
+    }
+
+    /// Copies the chosen Mesa next to `Bambu Scan.exe`; `opengl32=n,b` loads it, else Wine's builtin.
     private func installBundledMesa() throws {
-        guard let mesaDir = paths.bundledWineRootURL()?.appendingPathComponent("mesa", isDirectory: true) else { return }
+        guard let mesaDir = bundledMesaDir else { return }
         try syncFiles(["opengl32.dll", "libgallium_wgl.dll"], from: mesaDir, to: paths.extractedAppDir)
     }
 

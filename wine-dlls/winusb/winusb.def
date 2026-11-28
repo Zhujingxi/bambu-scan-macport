@@ -1,0 +1,15 @@
+LIBRARY winusb.dll
+EXPORTS
+    WinUsb_AbortPipe
+    WinUsb_ControlTransfer
+    WinUsb_FlushPipe
+    WinUsb_Free
+    WinUsb_GetAssociatedInterface
+    WinUsb_GetOverlappedResult
+    WinUsb_GetPipePolicy
+    WinUsb_Initialize
+    WinUsb_ReadPipe
+    WinUsb_ResetPipe
+    WinUsb_SetCurrentAlternateSetting
+    WinUsb_SetPipePolicy
+    WinUsb_WritePipe
