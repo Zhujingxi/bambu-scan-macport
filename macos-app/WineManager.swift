@@ -122,6 +122,7 @@ final class WineManager: @unchecked Sendable {
             }
         }
 
+        try syncBundledBuiltinDLLs()
         try applyFilesystemHygiene()
     }
 
@@ -297,7 +298,7 @@ final class WineManager: @unchecked Sendable {
         guard let compilerURL = paths.bundledPtxCompileURL() else { return }
         let fm = FileManager.default
         let existing = (try? fm.contentsOfDirectory(atPath: paths.metalCacheDir.path)) ?? []
-        if existing.contains(where: { $0.hasSuffix(".binarchive") || $0.hasSuffix(".metallib") }) {
+        if existing.filter({ $0.hasSuffix(".binarchive") || $0.hasSuffix(".metallib") }).count >= 30 {
             return
         }
         guard paths.isAppInstalled else { return }
@@ -323,18 +324,42 @@ final class WineManager: @unchecked Sendable {
         }
     }
 
-    /// Copies bundled Mesa llvmpipe (OpenGL 4.6) next to `Bambu Scan.exe`: macOS OpenGL stops at 4.1 and
-    /// SceneRenderer's GLSL 440-460 shaders draw nothing there. `opengl32=n,b` loads it, else Wine's builtin.
-    private func installBundledMesa() throws {
-        guard let mesaDir = paths.bundledWineRootURL()?.appendingPathComponent("mesa", isDirectory: true) else { return }
+    private func syncFiles(_ names: [String], from srcDir: URL, to dstDir: URL) throws {
         let fm = FileManager.default
-        for name in ["opengl32.dll", "libgallium_wgl.dll"] {
-            let src = mesaDir.appendingPathComponent(name)
-            let dst = paths.extractedAppDir.appendingPathComponent(name)
+        for name in names {
+            let src = srcDir.appendingPathComponent(name)
+            let dst = dstDir.appendingPathComponent(name)
             guard fm.fileExists(atPath: src.path), !fm.contentsEqual(atPath: src.path, andPath: dst.path) else { continue }
             try? fm.removeItem(at: dst)
             try fm.copyItem(at: src, to: dst)
         }
+    }
+
+    /// Keeps custom builtin Wine PE DLLs in `drive_c/windows/system32/` synced with the current `.app` bundle
+    /// when reusing an existing Wine prefix created by an older build.
+    private func syncBundledBuiltinDLLs() throws {
+        guard let peDir = paths.bundledWineRootURL()?.appendingPathComponent("lib/wine/x86_64-windows", isDirectory: true) else { return }
+        let sys32 = paths.winePrefixDir.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: sys32.path) else { return }
+        try syncFiles(
+            [
+                "cudart64_12.dll",
+                "rc_super_resolution.dll",
+                "wlanapi.dll",
+                "nvinfer_10.dll",
+                "gpu_info.dll",
+                "vcruntime140_threads.dll",
+            ],
+            from: peDir,
+            to: sys32
+        )
+    }
+
+    /// Copies bundled Mesa llvmpipe (OpenGL 4.6) next to `Bambu Scan.exe`: macOS OpenGL stops at 4.1 and
+    /// SceneRenderer's GLSL 440-460 shaders draw nothing there. `opengl32=n,b` loads it, else Wine's builtin.
+    private func installBundledMesa() throws {
+        guard let mesaDir = paths.bundledWineRootURL()?.appendingPathComponent("mesa", isDirectory: true) else { return }
+        try syncFiles(["opengl32.dll", "libgallium_wgl.dll"], from: mesaDir, to: paths.extractedAppDir)
     }
 
     /// Starts engine, prepares Wine prefix & hygiene, pre-warms cache, and launches `Bambu Scan.exe`.
