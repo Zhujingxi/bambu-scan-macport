@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-WINE_ROOT="${WINE_ROOT:-/Users/ying/Library/Application Support/BambuScan/BuildCache/Wine/Wine Stable.app/Contents/Resources/wine}"
+WINE_ROOT="${WINE_ROOT:-$HOME/Library/Application Support/BambuScan/BuildCache/Wine/Wine Stable.app/Contents/Resources/wine}"
 
 WINE_USER_DIR="/tmp/bs_wine_$(id -u)"
 OVERLAY_DIR="$WINE_USER_DIR/runtime"

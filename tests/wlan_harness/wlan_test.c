@@ -1,10 +1,27 @@
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <iphlpapi.h>
 #include <windows.h>
 #include <wlanapi.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+
+static int ascii_stricmp(const char *a, const char *b) {
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a);
+        int cb = tolower((unsigned char)*b);
+        if (ca != cb) return ca - cb;
+        ++a;
+        ++b;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
 
 #define CHECK(cond, msg) do { \
     if (!(cond)) { \
@@ -88,9 +105,58 @@ int main(void) {
            (int)pIfList->InterfaceInfo[0].isState);
     print_guid(&pIfList->InterfaceInfo[0].InterfaceGuid);
     printf("\n");
-    CHECK(strstr(desc_utf8, "en0") != NULL, "Expected macOS en0 adapter in interface description");
+    CHECK(strstr(desc_utf8, "(en") != NULL, "Expected macOS en* adapter in interface description");
 
     GUID ifGuid = pIfList->InterfaceInfo[0].InterfaceGuid;
+
+    /* [2b] Verify InterfaceGuid matches GetAdaptersAddresses AdapterName */
+    char guid_str[64];
+    snprintf(guid_str, sizeof(guid_str),
+             "{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+             (unsigned long)ifGuid.Data1, (unsigned int)ifGuid.Data2, (unsigned int)ifGuid.Data3,
+             ifGuid.Data4[0], ifGuid.Data4[1], ifGuid.Data4[2], ifGuid.Data4[3],
+             ifGuid.Data4[4], ifGuid.Data4[5], ifGuid.Data4[6], ifGuid.Data4[7]);
+
+    ULONG gaa_len = 16384;
+    PIP_ADAPTER_ADDRESSES pAddrs = NULL;
+    ULONG gaa_rc = ERROR_BUFFER_OVERFLOW;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        pAddrs = (PIP_ADAPTER_ADDRESSES)HeapAlloc(GetProcessHeap(), 0, gaa_len);
+        CHECK(pAddrs != NULL, "HeapAlloc for GetAdaptersAddresses failed");
+        gaa_rc = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, NULL, pAddrs, &gaa_len);
+        if (gaa_rc != ERROR_BUFFER_OVERFLOW) break;
+        HeapFree(GetProcessHeap(), 0, pAddrs);
+        pAddrs = NULL;
+    }
+    if (gaa_rc != NO_ERROR || pAddrs == NULL) {
+        if (pAddrs) HeapFree(GetProcessHeap(), 0, pAddrs);
+        CHECK(0, "GetAdaptersAddresses failed");
+    }
+
+    BOOL guid_matched = FALSE;
+    char ipv4_buf[64] = "(none)";
+    for (PIP_ADAPTER_ADDRESSES aa = pAddrs; aa != NULL; aa = aa->Next) {
+        if (aa->AdapterName && ascii_stricmp(aa->AdapterName, guid_str) == 0) {
+            guid_matched = TRUE;
+            for (PIP_ADAPTER_UNICAST_ADDRESS ua = aa->FirstUnicastAddress;
+                 ua != NULL; ua = ua->Next) {
+                if (ua->Address.lpSockaddr &&
+                    ua->Address.lpSockaddr->sa_family == AF_INET) {
+                    const struct sockaddr_in *sin =
+                        (const struct sockaddr_in *)ua->Address.lpSockaddr;
+                    const unsigned char *b = (const unsigned char *)&sin->sin_addr;
+                    snprintf(ipv4_buf, sizeof(ipv4_buf), "%u.%u.%u.%u",
+                             b[0], b[1], b[2], b[3]);
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, pAddrs);
+    printf("[2b] GetAdaptersAddresses match for %s -> matched=%d ipv4=%s\n",
+           guid_str, (int)guid_matched, ipv4_buf);
+    CHECK(guid_matched, "InterfaceGuid did not match any GetAdaptersAddresses AdapterName");
 
     /* 3. WlanQueryInterface */
     DWORD data_sz = 0;

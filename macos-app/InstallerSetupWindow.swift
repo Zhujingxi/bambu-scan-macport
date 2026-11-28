@@ -1,4 +1,5 @@
 import AppKit
+import CoreLocation
 import Foundation
 import UniformTypeIdentifiers
 
@@ -13,6 +14,8 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
     private let metalValueLabel = NSTextField(labelWithString: "")
     private let rosettaValueLabel = NSTextField(labelWithString: "")
     private let installRosettaButton = NSButton(title: "Install Rosetta 2...", target: nil, action: nil)
+    private let locationValueLabel = NSTextField(labelWithString: "")
+    private let locationActionButton = NSButton(title: "Grant...", target: nil, action: nil)
     private let shaValueLabel = NSTextField(labelWithString: "Waiting for Bambu Scan Windows installer (.exe)")
     private let statusLabel = NSTextField(labelWithString: "Select or download the official Windows installer to import Bambu Scan cleanly without executing Windows drivers.")
     private let progressBar = NSProgressIndicator()
@@ -23,13 +26,14 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
     private var downloadSession: URLSession?
     private var downloadTask: URLSessionDownloadTask?
     private var downloadsWatchTimer: Timer?
+    private var locationAuthObserver: NSObjectProtocol?
     private var isBusy = false
 
     init(onSetupComplete: @escaping () -> Void) {
         self.onSetupComplete = onSetupComplete
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 600, height: 470),
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -40,6 +44,7 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
         super.init(window: window)
 
         buildUI()
+        observeLocationAuthorization()
         refreshPreflightStatus()
         checkDownloadsFolderForExistingInstaller()
     }
@@ -52,6 +57,21 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
     deinit {
         downloadsWatchTimer?.invalidate()
         downloadTask?.cancel()
+        if let locationAuthObserver {
+            NotificationCenter.default.removeObserver(locationAuthObserver)
+        }
+    }
+
+    private func observeLocationAuthorization() {
+        locationAuthObserver = NotificationCenter.default.addObserver(
+            forName: .bambuScanLocationAuthChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshPreflightStatus()
+            }
+        }
     }
 
     private func buildUI() {
@@ -107,13 +127,13 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
         statusBox.boxType = .primary
         statusBox.translatesAutoresizingMaskIntoConstraints = false
 
-        let grid = NSGridView(numberOfColumns: 3, rows: 4)
+        let grid = NSGridView(numberOfColumns: 3, rows: 5)
         grid.rowSpacing = 8
         grid.columnSpacing = 12
         grid.translatesAutoresizingMaskIntoConstraints = false
 
-        let labels = ["Architecture:", "Metal 3 GPU:", "Rosetta 2:", "Installer SHA-256:"]
-        let valueFields = [archValueLabel, metalValueLabel, rosettaValueLabel, shaValueLabel]
+        let labels = ["Architecture:", "Metal 3 GPU:", "Rosetta 2:", "Wi-Fi Location:", "Installer SHA-256:"]
+        let valueFields = [archValueLabel, metalValueLabel, rosettaValueLabel, locationValueLabel, shaValueLabel]
         for (idx, title) in labels.enumerated() {
             let keyLabel = NSTextField(labelWithString: title)
             keyLabel.font = .systemFont(ofSize: 12, weight: .medium)
@@ -131,6 +151,12 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
                 installRosettaButton.bezelStyle = .rounded
                 installRosettaButton.controlSize = .small
                 trailingView = installRosettaButton
+            } else if idx == 3 {
+                locationActionButton.target = self
+                locationActionButton.action = #selector(onLocationActionClicked)
+                locationActionButton.bezelStyle = .rounded
+                locationActionButton.controlSize = .small
+                trailingView = locationActionButton
             } else {
                 trailingView = NSView()
             }
@@ -225,6 +251,17 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
             rosettaValueLabel.textColor = .systemOrange
             installRosettaButton.isHidden = false
         }
+
+        if report.locationAuthorized {
+            locationValueLabel.stringValue = "Authorized"
+            locationValueLabel.textColor = .systemGreen
+            locationActionButton.isHidden = true
+        } else {
+            locationValueLabel.stringValue = "Not Authorized (SSIDs redacted)"
+            locationValueLabel.textColor = .systemOrange
+            locationActionButton.title = report.locationStatus == .notDetermined ? "Grant..." : "Open Settings..."
+            locationActionButton.isHidden = false
+        }
     }
 
     private func checkDownloadsFolderForExistingInstaller() {
@@ -258,6 +295,10 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
                 self?.importInstaller(at: url, verifySHA256: true)
             }
         }
+    }
+
+    @objc private func onLocationActionClicked() {
+        LocationPermissionController.shared.requestOrOpenSettings()
     }
 
     @objc private func onInstallRosettaClicked() {

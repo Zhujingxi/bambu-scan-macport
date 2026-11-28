@@ -1,5 +1,6 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 
 #include "bs_metal_server.h"
@@ -32,6 +33,27 @@ static double bs_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1.0e6;
+}
+
+static uint32_t bs_query_gpu_core_count(void) {
+    uint32_t cores = 10u;
+    CFMutableDictionaryRef match = IOServiceMatching("AGXAccelerator");
+    if (!match) return cores;
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, match);
+    if (svc) {
+        CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+        if (prop) {
+            if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+                int32_t val = 0;
+                if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt32Type, &val) && val > 0) {
+                    cores = (uint32_t)val;
+                }
+            }
+            CFRelease(prop);
+        }
+        IOObjectRelease(svc);
+    }
+    return cores;
 }
 
 static NSString *bs_cache_dir(void) {
@@ -797,7 +819,7 @@ static int bs_compile_module_metal(
                                                attributes:nil
                                                     error:nil];
 
-    std::string hash = bs_sha256_hex((const uint8_t *)ptx_src, ptx_len, ctx->device.name.UTF8String, "bs-ptx2msl-v7");
+    std::string hash = bs_sha256_hex((const uint8_t *)ptx_src, ptx_len, ctx->device.name.UTF8String, "bs-ptx2msl-v8");
     NSString *mslCachePath = [cacheDir stringByAppendingPathComponent:
         [NSString stringWithFormat:@"%s.msl", hash.c_str()]];
     NSString *binArchivePath = [cacheDir stringByAppendingPathComponent:
@@ -1132,6 +1154,7 @@ extern "C" int bs_metal_handle_request(
             resp->simd_width = 32;
             resp->supports_metal3 = [ctx->device supportsFamily:MTLGPUFamilyMetal3] ? 1 : 0;
             snprintf(resp->device_name, sizeof(resp->device_name), "%s", ctx->device.name.UTF8String);
+            resp->gpu_core_count = bs_query_gpu_core_count();
             *out_payload = (uint8_t *)resp;
             bs_make_resp_hdr(hdr, out_hdr, BS_OK, sizeof(BsInitResp));
             pthread_mutex_unlock(&ctx->lock);

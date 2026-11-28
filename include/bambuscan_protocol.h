@@ -118,6 +118,8 @@ typedef struct __attribute__((aligned(8))) BsInitResp {
     uint32_t simd_width;
     uint32_t supports_metal3;
     char     device_name[128];
+    uint32_t gpu_core_count;
+    uint32_t reserved;
 } BsInitResp;
 
 typedef struct __attribute__((aligned(8))) BsShmAllocReq {
@@ -326,6 +328,10 @@ typedef struct __attribute__((aligned(8))) BsWlanInterfaceWire {
     uint32_t security_enabled;
     uint32_t auth_algo;
     uint32_t cipher_algo;
+    uint32_t location_authorized; /* 1 if CoreLocation authorized or SSID unredacted */
+    uint8_t  hw_mac[6];           /* Interface hardware MAC address for iphlpapi matching */
+    uint8_t  hw_mac_valid;        /* 1 if hw_mac is populated */
+    uint8_t  hw_mac_pad;
 } BsWlanInterfaceWire;
 
 typedef struct __attribute__((aligned(8))) BsWlanEnumResp {

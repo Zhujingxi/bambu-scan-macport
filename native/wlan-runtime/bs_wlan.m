@@ -6,6 +6,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -340,6 +341,16 @@ static CWInterface *bs_find_interface_by_guid(const uint8_t guid[16], uint8_t re
     return nil;
 }
 
+static BOOL bs_is_location_authorized(void) {
+    static CLLocationManager *s_loc_mgr = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s_loc_mgr = [[CLLocationManager alloc] init];
+    });
+    CLAuthorizationStatus st = [s_loc_mgr authorizationStatus];
+    return (st == kCLAuthorizationStatusAuthorizedAlways || (int)st == 3 || (int)st == 4);
+}
+
 static void bs_fill_interface_wire(CWInterface *iface, BsWlanInterfaceWire *out) {
     memset(out, 0, sizeof(*out));
     NSString *bsd = iface.interfaceName ?: @"en0";
@@ -377,16 +388,34 @@ static void bs_fill_interface_wire(CWInterface *iface, BsWlanInterfaceWire *out)
         out->rx_rate_kbps = kbps;
     }
     bs_map_security(iface.security, &out->security_enabled, &out->auth_algo, &out->cipher_algo);
+
+    bs_parse_mac(iface.hardwareAddress, out->hw_mac);
+    out->hw_mac_valid = (hw && hw.length >= 11) ? 1u : 0u;
+    out->location_authorized = (bs_is_location_authorized() || (iface.ssid && iface.ssid.length > 0)) ? 1u : 0u;
+
+    if (connected && (!iface.ssid || iface.ssid.length == 0)) {
+        static dispatch_once_t loc_warn_once;
+        dispatch_once(&loc_warn_once, ^{
+            fprintf(stderr,
+                    "[bs_wlan] WARNING: Wi-Fi interface %s is connected, but macOS Location Services is redacting SSIDs. "
+                    "Location Services permission must be granted for Bambu Scan.app.\n",
+                    out->bsd_name);
+        });
+    }
 }
 
 /* ---------- Profile Persistence ---------- */
 
 static NSString *bs_profiles_dir(void) {
     const char *override_dir = getenv("BAMBUSCAN_WLAN_PROFILES_DIR");
+    if (!override_dir || !override_dir[0]) {
+        override_dir = getenv("BAMBUSCAN_WLAN_PROFILES");
+    }
     NSString *dir = nil;
     if (override_dir && override_dir[0]) {
         dir = [NSString stringWithUTF8String:override_dir];
-    } else {
+    }
+    if (!dir || dir.length == 0) {
         NSString *home = NSHomeDirectory();
         dir = [home stringByAppendingPathComponent:@"Library/Application Support/BambuScan/WlanProfiles"];
     }
@@ -976,14 +1005,27 @@ static int bs_cmd_connect(const void *req, uint32_t req_len,
     CWNetwork *matched = nil;
     for (CWNetwork *net in nets) {
         if (net.ssid && [net.ssid isEqualToString:targetSsid]) {
-            matched = net;
-            break;
+            if (!matched || net.rssiValue > matched.rssiValue) {
+                matched = net;
+            }
         }
     }
-    if (!matched && nets.count == 1) {
-        /* If Location Services redacted net.ssid on a targeted SSID scan, accept single result */
-        CWNetwork *only = [nets anyObject];
-        if (!only.ssid) matched = only;
+    if (!matched && nets.count >= 1) {
+        /* If Location Services redacted net.ssid on a targeted SSID scan, pick strongest-RSSI result */
+        BOOL all_redacted = YES;
+        CWNetwork *best = nil;
+        for (CWNetwork *net in nets) {
+            if (net.ssid != nil) {
+                all_redacted = NO;
+                break;
+            }
+            if (!best || net.rssiValue > best.rssiValue) {
+                best = net;
+            }
+        }
+        if (all_redacted) {
+            matched = best;
+        }
     }
     if (!matched) {
         return bs_return_op(BS_ERR_NOT_FOUND, BS_WIN32_ERROR_NOT_FOUND, 0x38002u,
@@ -1047,54 +1089,56 @@ int bs_wlan_handle_request(
     if (!out_status || !out_resp || !out_resp_len) {
         return -1;
     }
-    *out_status = BS_ERR_INVALID_ARGUMENT;
-    *out_resp = NULL;
-    *out_resp_len = 0;
-
-    bs_wlan_init_once();
-
     __block int rc = -1;
-    dispatch_sync(g_wlan_queue, ^{
-        @autoreleasepool {
-            (void)[CLLocationManager class];
-            switch (cmd) {
-                case BS_CMD_WLAN_ENUM_INTERFACES:
-                    rc = bs_cmd_enum_interfaces(out_status, out_resp, out_resp_len);
-                    break;
-                case BS_CMD_WLAN_QUERY_INTERFACE:
-                    rc = bs_cmd_query_interface(req, req_len, out_status, out_resp, out_resp_len);
-                    break;
-                case BS_CMD_WLAN_SCAN:
-                    rc = bs_cmd_scan(req, req_len, out_status, out_resp, out_resp_len);
-                    break;
-                case BS_CMD_WLAN_GET_NETWORKS:
-                    rc = bs_cmd_get_networks(req, req_len, out_status, out_resp, out_resp_len);
-                    break;
-                case BS_CMD_WLAN_SET_PROFILE:
-                    rc = bs_cmd_set_profile(req, req_len, out_status, out_resp, out_resp_len);
-                    break;
-                case BS_CMD_WLAN_GET_PROFILE:
-                    rc = bs_cmd_get_profile(req, req_len, out_status, out_resp, out_resp_len);
-                    break;
-                case BS_CMD_WLAN_GET_PROFILE_LIST:
-                    rc = bs_cmd_get_profile_list(req, req_len, out_status, out_resp, out_resp_len);
-                    break;
-                case BS_CMD_WLAN_DELETE_PROFILE:
-                    rc = bs_cmd_delete_profile(req, req_len, out_status, out_resp, out_resp_len);
-                    break;
-                case BS_CMD_WLAN_CONNECT:
-                    rc = bs_cmd_connect(req, req_len, out_status, out_resp, out_resp_len);
-                    break;
-                case BS_CMD_WLAN_DISCONNECT:
-                    rc = bs_cmd_disconnect(req, req_len, out_status, out_resp, out_resp_len);
-                    break;
-                default:
-                    *out_status = BS_ERR_NOT_SUPPORTED;
-                    rc = -1;
-                    break;
+    @autoreleasepool {
+        *out_status = BS_ERR_INVALID_ARGUMENT;
+        *out_resp = NULL;
+        *out_resp_len = 0;
+
+        bs_wlan_init_once();
+
+        dispatch_sync(g_wlan_queue, ^{
+            @autoreleasepool {
+                (void)[CLLocationManager class];
+                switch (cmd) {
+                    case BS_CMD_WLAN_ENUM_INTERFACES:
+                        rc = bs_cmd_enum_interfaces(out_status, out_resp, out_resp_len);
+                        break;
+                    case BS_CMD_WLAN_QUERY_INTERFACE:
+                        rc = bs_cmd_query_interface(req, req_len, out_status, out_resp, out_resp_len);
+                        break;
+                    case BS_CMD_WLAN_SCAN:
+                        rc = bs_cmd_scan(req, req_len, out_status, out_resp, out_resp_len);
+                        break;
+                    case BS_CMD_WLAN_GET_NETWORKS:
+                        rc = bs_cmd_get_networks(req, req_len, out_status, out_resp, out_resp_len);
+                        break;
+                    case BS_CMD_WLAN_SET_PROFILE:
+                        rc = bs_cmd_set_profile(req, req_len, out_status, out_resp, out_resp_len);
+                        break;
+                    case BS_CMD_WLAN_GET_PROFILE:
+                        rc = bs_cmd_get_profile(req, req_len, out_status, out_resp, out_resp_len);
+                        break;
+                    case BS_CMD_WLAN_GET_PROFILE_LIST:
+                        rc = bs_cmd_get_profile_list(req, req_len, out_status, out_resp, out_resp_len);
+                        break;
+                    case BS_CMD_WLAN_DELETE_PROFILE:
+                        rc = bs_cmd_delete_profile(req, req_len, out_status, out_resp, out_resp_len);
+                        break;
+                    case BS_CMD_WLAN_CONNECT:
+                        rc = bs_cmd_connect(req, req_len, out_status, out_resp, out_resp_len);
+                        break;
+                    case BS_CMD_WLAN_DISCONNECT:
+                        rc = bs_cmd_disconnect(req, req_len, out_status, out_resp, out_resp_len);
+                        break;
+                    default:
+                        *out_status = BS_ERR_NOT_SUPPORTED;
+                        rc = -1;
+                        break;
+                }
             }
-        }
-    });
+        });
+    }
     return rc;
 }
 
