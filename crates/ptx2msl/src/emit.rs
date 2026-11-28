@@ -6,7 +6,7 @@ use crate::cfg::{build_cfg, collect_regs_op, collect_used_regs_in_nodes, Functio
 use crate::parser::sanitize_ident;
 use crate::soft_fp64::MSL_SOFT_FP64_HELPERS;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CompiledParam {
     pub offset: u32,
     pub size_bytes: u32,
@@ -14,7 +14,7 @@ pub struct CompiledParam {
     pub is_pointer: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CompiledKernel {
     pub name: String,
     pub msl_name: String,
@@ -31,7 +31,7 @@ pub struct CompiledKernel {
     pub error_message: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CompiledSymbol {
     pub name: String,
     pub offset: u64,
@@ -39,9 +39,10 @@ pub struct CompiledSymbol {
     pub space: u32, // 0 = global, 1 = const
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CompiledModule {
     pub ok: bool,
+    #[serde(skip)]
     pub msl_source: String,
     pub error_message: Option<String>,
     pub ptx_version_major: u32,

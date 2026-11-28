@@ -893,8 +893,17 @@ static int bs_compile_module_metal(
 ) {
     if (out_spilled_kernels) *out_spilled_kernels = 0;
 
+    NSString *cacheDir = bs_cache_dir();
+    [[NSFileManager defaultManager] createDirectoryAtPath:cacheDir
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+    std::string hash = bs_ptx_cache_key(ctx, ptx_src, ptx_len);
+    NSString *mslCachePath = [cacheDir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"%s.msl", hash.c_str()]];
     double t0 = bs_now_ms();
-    PtxModuleResult *ptx_res = ptx2msl_compile_module(ptx_src);
+    PtxModuleResult *ptx_res = ptx2msl_compile_module_cached(
+        ptx_src, bypass_cache ? nullptr : mslCachePath.fileSystemRepresentation);
     double t1 = bs_now_ms();
     if (out_ptx2msl_ms) *out_ptx2msl_ms = t1 - t0;
 
@@ -911,15 +920,6 @@ static int bs_compile_module_metal(
         *out_diag = std::string(ptx_res->error_message);
     }
 
-    NSString *cacheDir = bs_cache_dir();
-    [[NSFileManager defaultManager] createDirectoryAtPath:cacheDir
-                              withIntermediateDirectories:YES
-                                               attributes:nil
-                                                    error:nil];
-
-    std::string hash = bs_ptx_cache_key(ctx, ptx_src, ptx_len);
-    NSString *mslCachePath = [cacheDir stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"%s.msl", hash.c_str()]];
     NSString *binArchivePath = [cacheDir stringByAppendingPathComponent:
         [NSString stringWithFormat:@"%s.binarchive", hash.c_str()]];
     NSURL *binArchiveURL = [NSURL fileURLWithPath:binArchivePath];
