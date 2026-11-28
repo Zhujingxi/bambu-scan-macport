@@ -3,14 +3,14 @@ cask "bambu-scan" do
   sha256 :no_check # Replace with SHA-256 of BambuScan-0.1.0-arm64.dmg when publishing release
 
   url "https://github.com/bambus1/bambus1-macport/releases/download/v#{version}/BambuScan-#{version}-arm64.dmg"
-  name "Bambu Scan"
+  name "Bambu Scan (macport)"
   desc "macOS Apple Silicon port of Bambu Lab S1 3D scanner software via Metal 3"
   homepage "https://github.com/bambus1/bambus1-macport"
 
   depends_on arch: :arm64
   depends_on macos: ">= :sonoma"
 
-  app "Bambu Scan.app"
+  app "Bambu Scan (macport).app"
 
   caveats <<~EOS
     Bambu Scan for macOS requires:

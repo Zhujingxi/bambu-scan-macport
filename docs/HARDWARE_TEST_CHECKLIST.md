@@ -17,7 +17,7 @@ Validated target configuration: **M4 Mac mini (`Mac16,10`)** with wired Ethernet
 
 ### Option A: GUI Setup Window (Recommended on First Run)
 
-1. Launch `dist/Bambu Scan.app` via Finder or `open "dist/Bambu Scan.app"`.
+1. Launch `dist/Bambu Scan (macport).app` via Finder or `open "dist/Bambu Scan (macport).app"`.
 2. In the **Bambu Scan Setup** window (`InstallerSetupWindowController`), confirm pre-flight checks:
    - **Architecture:** `arm64 (Apple Silicon)`
    - **Metal 3 GPU:** `Metal 3` supported
@@ -32,7 +32,7 @@ Validated target configuration: **M4 Mac mini (`Mac16,10`)** with wired Ethernet
 Import directly from Terminal (no Windows drivers or VC++ installers are executed):
 
 ```bash
-"./dist/Bambu Scan.app/Contents/MacOS/BambuScanLauncher" \
+"./dist/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher" \
   --import-installer ~/Downloads/Bambu_Scan_01.00.00.50_public_win64.exe
 ```
 
@@ -61,16 +61,15 @@ After importing the installer, launch the app and follow `Logs/prewarm.log`. The
 To benchmark compilation and populate the persistent Metal archive cache separately, run:
 
 ```bash
-"./dist/Bambu Scan.app/Contents/MacOS/bambuscan-ptx-compile" \
+"./dist/Bambu Scan (macport).app/Contents/MacOS/bambuscan-ptx-compile" \
   --app-dir "$HOME/Library/Application Support/BambuScan/WinePrefix/drive_c/BambuScan" \
   --cache-dir "$HOME/Library/Application Support/BambuScan/Cache/Metal"
 ```
 
 ### Expected Compilation Scope & Timings
 
-Per `docs/PTX_COMPILATION_REPORT.md` (measured on `Apple M5 Max`; expect comparable ~7-minute cold compile on M4):
-- **46** canonical PTX modules / **411** `.entry` kernels (plus **16** `.func` device helpers and **5** kernels spilling static `.shared` >32,768 B to Unified Memory `[[buffer(4)]]`).
-- **Cold compilation**: ~**7 minutes** (`3661.83 ms` `ptx2msl` + `430032.61 ms` Metal LLVM compile in `PTX_COMPILATION_REPORT.md`, dominated by `DeepFusion/mod_0004_sm89.ptx` at ~362.5 s and `DeepFusion/mod_0005_sm89.ptx` at ~55.8 s).
+Measured on `Apple M5 Max` (expect a comparable cold compile on M4):
+- **Cold compilation**: ~**7 minutes**, dominated by two large modules.
 - **Warm reload in the same process**: **< 1 second** (`263.36 ms` total across all `MTLBinaryArchive` reloads). A new engine process can still spend time preparing Metal libraries from source before opening the UI.
 
 ---
@@ -83,12 +82,12 @@ macOS redacts Wi-Fi SSIDs and scan network names in CoreWLAN unless Location Ser
 
 - **Always launch via Finder or `open`:**
   ```bash
-  open "dist/Bambu Scan.app"
+  open "dist/Bambu Scan (macport).app"
   ```
-  Never expect Terminal-spawned child binaries to carry GUI TCC permissions—processes launched directly inside Terminal inherit Terminal's TCC context rather than `Bambu Scan.app`'s bundle state.
+  Never expect Terminal-spawned child binaries to carry GUI TCC permissions—processes launched directly inside Terminal inherit Terminal's TCC context rather than `Bambu Scan (macport).app`'s bundle state.
 - **In-process CoreWLAN IPC (`Run/wlan.sock`)**:
   - `BambuScanLauncher` hosts the CoreWLAN IPC server in-process at `~/Library/Application Support/BambuScan/Run/wlan.sock` and exports `BAMBUSCAN_WLAN_SOCK` to Wine (`wine-dlls/wlanapi/unixlib.c` prefers `BAMBUSCAN_WLAN_SOCK` and falls back to `BAMBUSCAN_ENGINE_SOCK` / `Run/engine.sock`).
-  - Because `CWWiFiClient` executes inside `BambuScanLauncher` itself, macOS attributes all CoreWLAN queries directly to `Bambu Scan.app` (`io.github.bambus1.macport`), which carries `NSLocationUsageDescription`, `NSLocationWhenInUseUsageDescription`, `NSLocationAlwaysAndWhenInUseUsageDescription`, and `NSLocalNetworkUsageDescription` in `packaging/Info.plist`.
+  - Because `CWWiFiClient` executes inside `BambuScanLauncher` itself, macOS attributes all CoreWLAN queries directly to `Bambu Scan (macport).app` (`io.github.bambus1.macport`), which carries `NSLocationUsageDescription`, `NSLocationWhenInUseUsageDescription`, `NSLocationAlwaysAndWhenInUseUsageDescription`, and `NSLocalNetworkUsageDescription` in `packaging/Info.plist`.
 
 ### Granting & Resetting TCC State
 
@@ -98,10 +97,10 @@ macOS redacts Wi-Fi SSIDs and scan network names in CoreWLAN unless Location Ser
    - Clicking **Grant...** / **Open Settings...** / **Wi-Fi Location: Grant Access...** either triggers the prompt (if `.notDetermined`) or opens **System Settings → Privacy & Security → Location Services**.
 3. **Ad-hoc Rebuild Caveat (`CODESIGN_IDENTITY="-"`)**:
    - `scripts/build_dmg.sh` defaults to ad-hoc signing (`CODESIGN_IDENTITY="-"`). Every rebuild changes the app's CDHash, which can invalidate macOS TCC Location trust across rebuilds.
-   - After rebuilding `dist/Bambu Scan.app` with ad-hoc signing, reset Location TCC for the bundle identifier and re-grant on next launch (or sign with a persistent certificate via `CODESIGN_IDENTITY="..." ./scripts/build_dmg.sh`):
+   - After rebuilding `dist/Bambu Scan (macport).app` with ad-hoc signing, reset Location TCC for the bundle identifier and re-grant on next launch (or sign with a persistent certificate via `CODESIGN_IDENTITY="..." ./scripts/build_dmg.sh`):
      ```bash
      tccutil reset Location io.github.bambus1.macport
-     open "dist/Bambu Scan.app"
+     open "dist/Bambu Scan (macport).app"
      ```
 
 ---
@@ -113,7 +112,7 @@ Before attaching a physical Bambu Lab S1, verify the launcher, OpenGL renderer, 
 ### 4.1 Headless Launcher Smoke Check
 
 ```bash
-"./dist/Bambu Scan.app/Contents/MacOS/BambuScanLauncher" --headless-smoke
+"./dist/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher" --headless-smoke
 ```
 
 Confirms `arm64`, Metal 3 device, Rosetta 2, filesystem hygiene (`Z:\` -> `RestrictedRoot/`, `D:\` -> `SharedExports/`, `E:\` -> `UserFiles/Documents/`), `bambuscan-engine` socket readiness (`Run/engine.sock`), `wineboot -u` Wine prefix setup, and `cmd /c echo WINE_SMOKE_OK`.
@@ -143,7 +142,7 @@ WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree=d;mshtml=d;cudart64_12=b;rc_supe
 - **`vcomp140=n,b`**: Allows an optional native MSVC `vcomp140.dll` in `C:\BambuScan\` if supplied (`$INSTDIR/Bambu Scan/` itself does not ship `vcomp140.dll` because it lives inside the skipped `VC_redist.x64.exe` prerequisites). When falling back to Wine 11's builtin `vcomp140.dll`, `_vcomp_for_dynamic_init` logs `fixme:vcomp` on `0x61`/`0x62`/`0x63` flags and falls back to guided dynamic scheduling (`mode = 3`), completing `100/100` iterations on all 6 flags cleanly. Wine 11 leaves the 64-bit pair `_vcomp_for_dynamic_init_i8`/`_next_i8` as aborting stubs, and `core_grail.dll`/`post_vale.dll` call them while saving a scan (the app died with `c0000409`). `wine-dlls/vcomp140` replaces the builtin with a proxy that forwards everything to Wine's `vcomp.dll` and implements that pair on top of the 32-bit scheduler.
 - **CUDA/Metal trace logging**: Set `BAMBUSCAN_CUDA_TRACE=1` (`wine-dlls/cudart64_12/cudart64_12_unix.c`) when launching to log kernel registration failures, launches, and batch errors to `Logs/wine.log` (and optionally `BAMBUSCAN_WINEDEBUG=...` to override the default `WINEDEBUG=-all`):
   ```bash
-  BAMBUSCAN_CUDA_TRACE=1 open "dist/Bambu Scan.app"
+  BAMBUSCAN_CUDA_TRACE=1 open "dist/Bambu Scan (macport).app"
   ```
 
 ### 4.4 `tests/gui_harness` Helpers (`build/tests/`)
@@ -157,7 +156,7 @@ make -C tests/gui_harness
 This builds `glprobe.exe`, `vcomp_test.exe`, `wshot.exe`, and `wuia.exe`. Because the confined `WinePrefix` maps `Z:\` to empty `RestrictedRoot/`, copy helper `.exe`s inside `C:\` (for example `C:\BambuScan\` so `glprobe.exe` sits beside Mesa `opengl32.dll`/`libgallium_wgl.dll`, or `C:\windows\temp\`) and invoke them via Windows paths, then remove them and run `wineserver -k` afterward:
 
 ```bash
-APP_BIN="./dist/Bambu Scan.app/Contents/Resources/wine/bin"
+APP_BIN="./dist/Bambu Scan (macport).app/Contents/Resources/wine/bin"
 C_APP="$HOME/Library/Application Support/BambuScan/WinePrefix/drive_c/BambuScan"
 cp build/tests/{glprobe,vcomp_test}.exe "$C_APP/"
 
@@ -259,7 +258,7 @@ networksetup -setairportnetwork en1 BAMBU_TEST_S1 "<test-password>"
 networksetup -setairportnetwork en1 "$ORIG_SSID" "<orig-password>"
 ```
 
-Inside `Bambu Scan.app` itself (without `BAMBUSCAN_WLAN_DRY_RUN`), `WlanConnect` triggers real CoreWLAN `scanForNetworksWithName:includeHidden:error:` and `associateToNetwork:password:error:` on `en1`, and `WlanDisconnect` calls `[iface disassociate]`.
+Inside `Bambu Scan (macport).app` itself (without `BAMBUSCAN_WLAN_DRY_RUN`), `WlanConnect` triggers real CoreWLAN `scanForNetworksWithName:includeHidden:error:` and `associateToNetwork:password:error:` on `en1`, and `WlanDisconnect` calls `[iface disassociate]`.
 
 ---
 
@@ -280,18 +279,18 @@ Check it without the app (same libusb 1.0.30 backend as `scan_device.dll` / `sss
 make -C tests/usb_harness
 cp tests/usb_harness/build/usb_probe.exe "$HOME/Library/Application Support/BambuScan/WinePrefix/drive_c/"
 WINEPREFIX="$HOME/Library/Application Support/BambuScan/WinePrefix" LIBUSB_DEBUG=3 \
-  "dist/Bambu Scan.app/Contents/Resources/wine/bin/wine" 'C:\usb_probe.exe'   # expect speed super, RESULT: PASS
+  "dist/Bambu Scan (macport).app/Contents/Resources/wine/bin/wine" 'C:\usb_probe.exe'   # expect speed super, RESULT: PASS
 ```
 
 While the app runs, `ioreg -p IOService -l -w0 -r -n "Bambu Lab S1"` shows `winedevice.exe` user clients on each interface; their `IOMemoryDescriptor` counters grow with traffic. Only one process can own the device: quit other USB tools first.
 
 ### 6.2 Hardware-Day Wi-Fi 6 Bring-Up Sequence
 
-1. **Pre-check**: Confirm `Bambu Scan.app` launches cleanly, **Wi-Fi Location: Authorized** is active in the menu bar, `Cache/Metal/` has pre-warmed `.binarchive` files, and `en0` (Ethernet) does not conflict with the scanner AP subnet on `en1`.
+1. **Pre-check**: Confirm `Bambu Scan (macport).app` launches cleanly, **Wi-Fi Location: Authorized** is active in the menu bar, `Cache/Metal/` has pre-warmed `.binarchive` files, and `en0` (Ethernet) does not conflict with the scanner AP subnet on `en1`.
 2. **Power on S1**: Put the Bambu Lab S1 into wireless pairing / AP mode (broadcasting its `BAMBU_*` network).
 3. **Connect & scan**: Run the scanner discovery / wireless connect flow in Bambu Scan; confirm `en1` associates (`ifconfig en1` / `ipconfig getsummary en1`), acquires an IPv4 address on the S1 subnet, and streams scan frames.
 4. **Reconstruct & export**: Run mesh/point-cloud reconstruction and texture enhancement; export output to `D:\` (`SharedExports/`) or `E:\` (`UserFiles/Documents/`) and verify the exported files on macOS.
-5. **Observe GPU/SR runtime**: If diagnosing compute behavior, re-run with `BAMBUSCAN_CUDA_TRACE=1 open "dist/Bambu Scan.app"` and tail `Logs/engine.log` + `Logs/wine.log`.
+5. **Observe GPU/SR runtime**: If diagnosing compute behavior, re-run with `BAMBUSCAN_CUDA_TRACE=1 open "dist/Bambu Scan (macport).app"` and tail `Logs/engine.log` + `Logs/wine.log`.
 
 ### 6.3 Confined State & Triage Paths (`~/Library/Application Support/BambuScan/`)
 
@@ -315,5 +314,5 @@ While the app runs, `ioreg -p IOService -l -w0 -r -n "Bambu Lab S1"` shows `wine
 Back up anything needed from `SharedExports/` and `UserFiles/`, then either click **Reset / Remove App Data...** in the Bambu Scan menu bar or run:
 
 ```bash
-"./dist/Bambu Scan.app/Contents/MacOS/BambuScanLauncher" --reset-app-data
+"./dist/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher" --reset-app-data
 ```
