@@ -139,7 +139,7 @@ Load `D:\torus_noisy.obj` and `D:\sphere_cloud.asc` inside Bambu Scan to validat
 WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree=d;mshtml=d;cudart64_12=b;rc_super_resolution=b;wlanapi=b;nvinfer_10=b;gpu_info=b;vcruntime140_threads=b;vcomp140=n,b;opengl32=n,b"
 ```
 - **`opengl32=n,b`**: Loads bundled Mesa `llvmpipe` (`opengl32.dll` + `libgallium_wgl.dll`, Mesa `26.3.1`, copied beside `Bambu Scan.exe` from `Contents/Resources/wine/mesa/`) for OpenGL 4.6 Core / GLSL 440–460 (`SceneRenderer` fails on macOS's OpenGL 4.1 ceiling).
-- **`vcomp140=n,b`**: Uses the native MSVC `vcomp140.dll` in `C:\BambuScan\` before Wine's builtin because `Mesh.dll` passes OpenMP dynamic-schedule flags `0x62` (`INCREMENT|0x20|CHUNKED`), which Wine 11's builtin `vcomp140` mishandles (`0` iterations).
+- **`vcomp140=n,b`**: Allows an optional native MSVC `vcomp140.dll` in `C:\BambuScan\` if supplied (`$INSTDIR/Bambu Scan/` itself does not ship `vcomp140.dll` because it lives inside the skipped `VC_redist.x64.exe` prerequisites). When falling back to Wine 11's builtin `vcomp140.dll`, `_vcomp_for_dynamic_init` logs `fixme:vcomp` on `0x61`/`0x62`/`0x63` flags and falls back to guided dynamic scheduling (`mode = 3`), completing `100/100` iterations on all 6 flags cleanly.
 - **CUDA/Metal trace logging**: Set `BAMBUSCAN_CUDA_TRACE=1` (`wine-dlls/cudart64_12/cudart64_12_unix.c`) when launching to log kernel registration failures, launches, and batch errors to `Logs/wine.log` (and optionally `BAMBUSCAN_WINEDEBUG=...` to override the default `WINEDEBUG=-all`):
   ```bash
   BAMBUSCAN_CUDA_TRACE=1 open "dist/Bambu Scan.app"
@@ -153,19 +153,24 @@ Build the Win64 diagnostic utilities into `build/tests/`:
 make -C tests/gui_harness
 ```
 
-This builds `glprobe.exe`, `vcomp_test.exe`, `wshot.exe`, and `wuia.exe`. Run them inside the app's Wine prefix against `C:\BambuScan` (where `opengl32.dll`, `libgallium_wgl.dll`, and `vcomp140.dll` reside):
+This builds `glprobe.exe`, `vcomp_test.exe`, `wshot.exe`, and `wuia.exe`. Because the confined `WinePrefix` maps `Z:\` to empty `RestrictedRoot/`, copy helper `.exe`s inside `C:\` (for example `C:\BambuScan\` so `glprobe.exe` sits beside Mesa `opengl32.dll`/`libgallium_wgl.dll`, or `C:\windows\temp\`) and invoke them via Windows paths, then remove them and run `wineserver -k` afterward:
 
 ```bash
-WINE_BIN="./dist/Bambu Scan.app/Contents/Resources/wine/bin/wine"
+APP_BIN="./dist/Bambu Scan.app/Contents/Resources/wine/bin"
+C_APP="$HOME/Library/Application Support/BambuScan/WinePrefix/drive_c/BambuScan"
+cp build/tests/{glprobe,vcomp_test}.exe "$C_APP/"
+
 export WINEPREFIX="$HOME/Library/Application Support/BambuScan/WinePrefix"
 export WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree=d;mshtml=d;vcomp140=n,b;opengl32=n,b"
-export WINEPATH="Z:$(printf '%s' "$HOME/Library/Application Support/BambuScan/WinePrefix/drive_c/BambuScan" | tr '/' '\\')"
 
 # 1. Verify Mesa llvmpipe OpenGL 4.6 + GLSL 440/460 compilation
-"$WINE_BIN" build/tests/glprobe.exe
+(cd "$C_APP" && "$APP_BIN/wine" 'C:\BambuScan\glprobe.exe')
 
-# 2. Verify native MSVC vcomp140 OpenMP dynamic-loop flags (0x42, 0x62, 0x41, 0x61, 0x43, 0x63)
-"$WINE_BIN" build/tests/vcomp_test.exe
+# 2. Verify vcomp140 OpenMP dynamic-loop flags (0x42, 0x62, 0x41, 0x61, 0x43, 0x63 -> 100/100)
+(cd "$C_APP" && "$APP_BIN/wine" 'C:\BambuScan\vcomp_test.exe')
+
+rm -f "$C_APP/glprobe.exe" "$C_APP/vcomp_test.exe"
+"$APP_BIN/wineserver" -k
 ```
 
 For headless GUI inspection and driving Qt windows while `Bambu Scan.exe` is running:
@@ -208,7 +213,7 @@ netstat -rn -f inet
 
 Checkpoints:
 1. Keep **Ethernet (`en0`)** and **Wi-Fi (`en1`)** on **non-overlapping IPv4 subnets**. If `en0` and `en1` share a subnet with the scanner or collide on default routes, scanner packets may egress `en0` instead of `en1`.
-2. Ensure Wi-Fi (`en1`) is powered on (`networksetup -setairportpower en1 on`) and ready to join the S1's dedicated `BAMBU_*` AP while `en0` retains general LAN/internet connectivity if needed.
+2. Ensure Wi-Fi (`en1`) is powered on (`networksetup -setairportpower en1 on`) and ready to join the S1's dedicated `BAMBU_*` AP while `en0` retains general LAN/internet connectivity if needed. (See [docs/SCAN_DEVICE_AUDIT.md](SCAN_DEVICE_AUDIT.md) for full `scan_device.dll` / `sss_io.dll` UDP `32001`–`32004` + `bind(local_ip)` TCP socket details.)
 3. Confirm `wlanapi.dll` GUID matching works cleanly across both NICs:
    - `native/wlan-runtime/bs_wlan.m` populates `bsd_name` (`en1`), `description` (`Apple CoreWLAN Wi-Fi (en1) [<MAC>]`), and `hw_mac` (`hw_mac_valid = 1`).
    - `wine-dlls/wlanapi/wlanapi.c` (`resolve_iphlpapi_guid`) matches `hw_mac` against `IPHLPAPI!GetAdaptersAddresses` `PhysicalAddress` (priority 1, falling back to `bsd_name` vs. `FriendlyName`/`Description`, then `IF_TYPE_IEEE80211`) and records the Win32 `GUID` ↔ CoreWLAN `unix_guid` mapping so `scan_device.dll` (`WifiManger::GetAllWlanInterfaces`) gets the right adapter IPv4 address.
@@ -261,8 +266,8 @@ Inside `Bambu Scan.app` itself (without `BAMBUSCAN_WLAN_DRY_RUN`), `WlanConnect`
 
 ### 6.1 Known Open Gap: USB 3.1 Wired Scanning
 
-- **USB 3.1 wired scanning is currently unaudited and unimplemented.**
-- `NSISExtractor.swift` skips `$INSTDIR/Drivers`, and Wine on macOS lacks WinUSB / USB 3.1 bulk-transfer passthrough for scanner hardware endpoints.
+- **USB 3.1 wired scanning is currently unaudited/unimplemented under stock Wine on macOS** (see [docs/SCAN_DEVICE_AUDIT.md](SCAN_DEVICE_AUDIT.md) Section 3 for full reverse-engineering findings).
+- `NSISExtractor.swift` skips `$INSTDIR/Drivers`, and `scan_device.dll` / `sss_io.dll` statically link Windows `libusb` (`WinUSB` / `SetupAPI` / `Cfgmgr32` / `libusb_get_device_speed() >= 4`), which Wine on macOS does not implement for SuperSpeed bulk transfers.
 - **Use Wi-Fi 6 (`en1`) mode for all initial hardware bring-up.** Do not attempt USB-wired scanner bring-up under Wine in this build.
 
 ### 6.2 Hardware-Day Wi-Fi 6 Bring-Up Sequence
