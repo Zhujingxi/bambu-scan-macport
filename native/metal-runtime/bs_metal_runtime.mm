@@ -876,6 +876,50 @@ static std::string bs_ptx_cache_key(BsMetalContext *ctx, const char *ptx, size_t
     return bs_sha256_hex((const uint8_t *)ptx, len, ctx->device.name.UTF8String, "bs-ptx2msl-v8");
 }
 
+// MTLCompilerService peaks at ~0.7 GB RSS per MB of MSL (7 GB for a 10.5 MB unit), so admit compiles by that estimate
+static constexpr uint64_t bs_compile_cost(uint64_t msl_bytes) { return std::max<uint64_t>(256ull << 20, msl_bytes * 717); }
+static constexpr uint64_t bs_compile_budget(uint64_t phys_bytes) { return phys_bytes / 3; }
+static constexpr bool bs_compile_admit(uint64_t used, long running, uint64_t cost, uint64_t budget, long max_jobs) {
+    return running == 0 || (running < max_jobs && used + cost <= budget);  // an oversized unit still runs, alone
+}
+static_assert(bs_compile_admit(0, 0, bs_compile_cost(11u << 20), bs_compile_budget(8ull << 30), 18), "oversized unit runs alone");
+static_assert(!bs_compile_admit(bs_compile_cost(2u << 20), 1, bs_compile_cost(2u << 20), bs_compile_budget(8ull << 30), 18), "8 GB: >2 MB units serial");
+static_assert(!bs_compile_admit(bs_compile_cost(10u << 20), 1, bs_compile_cost(256u << 10), bs_compile_budget(16ull << 30), 18), "16 GB: march_cube runs alone");
+static_assert(!bs_compile_admit(bs_compile_cost(5u << 20), 1, bs_compile_cost(3u << 20), bs_compile_budget(16ull << 30), 18), "16 GB: 5+3 MB serial");
+static_assert(bs_compile_admit(bs_compile_cost(11u << 20), 1, bs_compile_cost(11u << 20), bs_compile_budget(64ull << 30), 18), "64 GB: both march_cubes together");
+static_assert(!bs_compile_admit(0, 18, bs_compile_cost(0), bs_compile_budget(64ull << 30), 18), "core cap");
+
+static void bs_compile_budgeted(const std::vector<size_t> &msl_sizes, void (^body)(size_t)) {
+    const char *ram_gb = getenv("BAMBUSCAN_ASSUME_RAM_GB");  // testing only: simulate a smaller Mac
+    uint64_t budget = bs_compile_budget(ram_gb ? (uint64_t)atoll(ram_gb) << 30 : [NSProcessInfo processInfo].physicalMemory);
+    long max_jobs = (long)[NSProcessInfo processInfo].activeProcessorCount;
+    std::vector<size_t> order(msl_sizes.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    // Largest first: the slowest units bound the wall time, so start them at t=0
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return msl_sizes[a] > msl_sizes[b]; });
+    struct { std::mutex m; std::condition_variable cv; uint64_t used = 0; long running = 0; } gate;
+    auto *g = &gate;
+    auto *p_order = &order;
+    auto *p_sizes = &msl_sizes;
+    dispatch_apply(order.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        size_t u = (*p_order)[i];
+        uint64_t cost = bs_compile_cost((*p_sizes)[u]);
+        {
+            std::unique_lock<std::mutex> lk(g->m);
+            g->cv.wait(lk, [&] { return bs_compile_admit(g->used, g->running, cost, budget, max_jobs); });
+            g->used += cost;
+            g->running++;
+        }
+        body(u);
+        {
+            std::lock_guard<std::mutex> lk(g->m);
+            g->used -= cost;
+            g->running--;
+        }
+        g->cv.notify_all();
+    });
+}
+
 static int bs_compile_module_metal(
     BsMetalContext *ctx,
     const char     *ptx_src,
@@ -1098,20 +1142,14 @@ static int bs_compile_module_metal(
             std::vector<uint8_t> v_hit(vcount, 1);
             std::vector<uint8_t> v_dirty(vcount, 0);
             std::vector<std::string> v_err(vcount);
-            size_t max_v_bytes = 0;
-            for (const auto &v : vis_fns) {
-                if (v.msl_source.size() > max_v_bytes) max_v_bytes = v.msl_source.size();
-            }
-            long vpar = (max_v_bytes > 2ull * 1024ull * 1024ull) ? 1 : 2;
-            dispatch_semaphore_t vsem = dispatch_semaphore_create(vpar);
-            dispatch_queue_t vq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+            std::vector<size_t> v_sizes;
+            for (const auto &v : vis_fns) v_sizes.push_back(v.msl_source.size());
             auto *p_vfns = &vis_fns;
             auto *p_vhit = &v_hit;
             auto *p_vdirty = &v_dirty;
             auto *p_verr = &v_err;
-            dispatch_apply(vcount, vq, ^(size_t vi) {
+            bs_compile_budgeted(v_sizes, ^(size_t vi) {
                 @autoreleasepool {
-                    dispatch_semaphore_wait(vsem, DISPATCH_TIME_FOREVER);
                     bool vh = (archiveExisted != NO);
                     bool vd = false;
                     std::string ve;
@@ -1119,7 +1157,6 @@ static int bs_compile_module_metal(
                     (*p_vhit)[vi] = vh ? 1 : 0;
                     (*p_vdirty)[vi] = vd ? 1 : 0;
                     (*p_verr)[vi] = std::move(ve);
-                    dispatch_semaphore_signal(vsem);
                 }
             });
             for (size_t vi = 0; vi < vcount; ++vi) {
@@ -1143,16 +1180,10 @@ static int bs_compile_module_metal(
         auto *p_udirty = &u_dirty;
         auto *p_uerr = &u_err;
 
-        size_t max_u_bytes = 0;
-        for (const auto &u : units) {
-            if (u.msl_source.size() > max_u_bytes) max_u_bytes = u.msl_source.size();
-        }
-        long par = (max_u_bytes > 2ull * 1024ull * 1024ull) ? 1 : 4;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(par);
-        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-        dispatch_apply(ucount, q, ^(size_t u) {
+        std::vector<size_t> u_sizes;
+        for (const auto &u : units) u_sizes.push_back(u.msl_source.size());
+        bs_compile_budgeted(u_sizes, ^(size_t u) {
             @autoreleasepool {
-                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
                 std::vector<BsKernel *> ptrs;
                 ptrs.reserve((*p_uk)[u].size());
                 for (uint32_t ki : (*p_uk)[u]) {
@@ -1165,7 +1196,6 @@ static int bs_compile_module_metal(
                 (*p_uhit)[u] = uh ? 1 : 0;
                 (*p_udirty)[u] = ud ? 1 : 0;
                 (*p_uerr)[u] = std::move(ue);
-                dispatch_semaphore_signal(sem);
             }
         });
 
