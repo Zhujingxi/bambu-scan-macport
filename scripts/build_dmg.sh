@@ -41,6 +41,9 @@ fi
 if [[ -x "$BUILD_DIR/bin/bambuscan-ptx-compile" ]]; then
   cp -f "$BUILD_DIR/bin/bambuscan-ptx-compile" "$APP_DIR/Contents/MacOS/bambuscan-ptx-compile"
   chmod 755 "$APP_DIR/Contents/MacOS/bambuscan-ptx-compile"
+elif [[ "$ALLOW_PARTIAL" != "1" ]]; then
+  echo "ERROR: Missing $BUILD_DIR/bin/bambuscan-ptx-compile" >&2
+  exit 1
 fi
 
 if [[ -d "$WINE_SRC" ]]; then

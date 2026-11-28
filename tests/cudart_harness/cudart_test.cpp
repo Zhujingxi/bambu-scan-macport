@@ -525,7 +525,12 @@ static void stub_surface_read() {}
 static void stub_spill_40k() {}
 static void stub_func_local_test() {}
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--dump-ptx") == 0) {
+        fputs(TEST_PTX, stdout);
+        return 0;
+    }
+    const bool precompiled = argc == 2 && strcmp(argv[1], "--precompiled") == 0;
     setbuf(stdout, nullptr);
     printf("=== BambuScan Wine cudart64_12 End-to-End Harness ===\n");
     int count = 0;
@@ -552,15 +557,28 @@ int main() {
 
     // Cold fatbin compile timing
     FatBinBuilder fb;
-    std::string cold_ptx = std::string("// cold-salt-") +
+    std::string cold_ptx = precompiled ? TEST_PTX : std::string("// cold-salt-") +
         std::to_string((long long)std::chrono::steady_clock::now().time_since_epoch().count()) + "\n" + TEST_PTX;
     fb.build(cold_ptx.c_str());
+
+    if (precompiled) {
+        FatBinBuilder missing;
+        std::string unprepared_ptx = cold_ptx + "\n// unprepared";
+        missing.build(unprepared_ptx.c_str());
+        void **unexpected = __cudaRegisterFatBinary(&missing.wrapper);
+        bool registered = unexpected && *unexpected;
+        __cudaUnregisterFatBinary(unexpected);
+        if (registered) {
+            fprintf(stderr, "Unprepared PTX registered in precompiled-only mode\n");
+            return 1;
+        }
+    }
 
     auto tc0 = std::chrono::steady_clock::now();
     void **h = __cudaRegisterFatBinary(&fb.wrapper);
     __cudaRegisterFatBinaryEnd(h);
     double cold_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
-    if (!h) { fprintf(stderr, "Fatbin registration failed!\n"); return 1; }
+    if (!h || !*h) { fprintf(stderr, "Fatbin registration failed!\n"); return 1; }
     __cudaRegisterFunction(h, (const char *)&stub_uva_fp64, (char *)"k_uva_fp64", "k_uva_fp64", -1, 0, 0, 0, 0, 0);
     __cudaRegisterFunction(h, (const char *)&stub_smem_matmul, (char *)"k_smem_matmul", "k_smem_matmul", -1, 0, 0, 0, 0, 0);
     __cudaRegisterFunction(h, (const char *)&stub_warp_atom_bits, (char *)"k_warp_atom_bits", "k_warp_atom_bits", -1, 0, 0, 0, 0, 0);
@@ -582,8 +600,13 @@ int main() {
     void **h2 = __cudaRegisterFatBinary(&fb_warm.wrapper);
     __cudaRegisterFatBinaryEnd(h2);
     double warm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+    if (!h2 || !*h2 || *h == *h2) {
+        fprintf(stderr, "Repeated fatbin registration failed\n");
+        return 1;
+    }
     __cudaUnregisterFatBinary(h2);
-    printf("2. Fatbin compile: cold=%.2f ms, warm=%.2f ms\n", cold_ms, warm_ms);
+    printf("2. Fatbin %s: first=%.2f ms, repeat=%.2f ms\n",
+           precompiled ? "precompiled registration" : "compile", cold_ms, warm_ms);
 
     // Test 3: Unified Memory + UVA interior struct pointers + .f32/.f64 Soft-FP64 (< 1e-12)
     const int N64 = 64;
