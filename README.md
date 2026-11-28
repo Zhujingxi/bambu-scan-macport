@@ -1,4 +1,4 @@
-# Bambu Scan for macOS (unofficial)
+# Bambu Scan (macport)
 
 Run Bambu Lab's Windows **Bambu Scan** 3D scanner software on Apple Silicon Macs. The wrapper uses Wine to run the user-installed Windows app and bridges CUDA compute and Wi-Fi to macOS.
 
@@ -31,10 +31,10 @@ Tested with Bambu Scan `01.00.00.50` on Apple Silicon (macOS 14+).
 
 ## Install
 
-1. [Build the disk image](#build-from-source), open `dist/BambuScan-0.1.0-arm64.dmg`, and drag **Bambu Scan.app** into `/Applications`.
+1. [Build the disk image](#build-from-source), open `dist/BambuScan-0.1.0-arm64.dmg`, and drag **Bambu Scan (macport).app** into `/Applications`.
 2. Because the app is not notarized, clear the quarantine flag once:
    ```bash
-   xattr -dr com.apple.quarantine "/Applications/Bambu Scan.app"
+   xattr -dr com.apple.quarantine "/Applications/Bambu Scan (macport).app"
    ```
 3. Open **Bambu Scan**. On first launch, the setup wizard lets you download `Bambu_Scan_01.00.00.50_public_win64.exe` from Bambu Lab or pick a local copy (a file in `~/Downloads` is detected automatically).
 4. Allow **Location** and **Local Network** access when macOS asks, then connect to the scanner over Wi-Fi.
@@ -48,13 +48,13 @@ Normally you just open **Bambu Scan** from `/Applications`. The menu bar icon op
 ### Check that everything works
 
 ```bash
-"/Applications/Bambu Scan.app/Contents/MacOS/BambuScanLauncher" --headless-smoke
+"/Applications/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher" --headless-smoke
 ```
 
 ### Import an installer from the command line
 
 ```bash
-"/Applications/Bambu Scan.app/Contents/MacOS/BambuScanLauncher" \
+"/Applications/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher" \
   --import-installer ~/Downloads/Bambu_Scan_01.00.00.50_public_win64.exe
 ```
 
@@ -63,7 +63,7 @@ Normally you just open **Bambu Scan** from `/Applications`. The menu bar icon op
 Deletes `~/Library/Application Support/BambuScan/` (back up `SharedExports/` first) so the setup wizard runs again on next launch:
 
 ```bash
-"/Applications/Bambu Scan.app/Contents/MacOS/BambuScanLauncher" --reset-app-data
+"/Applications/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher" --reset-app-data
 ```
 
 ### Uninstall
@@ -71,8 +71,8 @@ Deletes `~/Library/Application Support/BambuScan/` (back up `SharedExports/` fir
 Back up `~/Library/Application Support/BambuScan/SharedExports/`, then remove the app and its data:
 
 ```bash
-"/Applications/Bambu Scan.app/Contents/MacOS/BambuScanLauncher" --reset-app-data
-rm -rf "/Applications/Bambu Scan.app" ~/Library/Caches/io.github.bambus1.macport
+"/Applications/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher" --reset-app-data
+rm -rf "/Applications/Bambu Scan (macport).app" ~/Library/Caches/io.github.bambus1.macport
 ```
 
 ## Common problems
@@ -81,13 +81,13 @@ Run `--headless-smoke` first. Logs are in `~/Library/Application Support/BambuSc
 
 | Problem | Fix |
 | --- | --- |
-| macOS says **Bambu Scan** is damaged or can't be opened | Run `xattr -dr com.apple.quarantine "/Applications/Bambu Scan.app"`. |
+| macOS says **Bambu Scan** is damaged or can't be opened | Run `xattr -dr com.apple.quarantine "/Applications/Bambu Scan (macport).app"`. |
 | Rosetta 2 is missing | Click **Install Rosetta 2...** in the setup window, or run `softwareupdate --install-rosetta --agree-to-license`. |
 | Menu bar shows **Preparing CUDA shaders…** | The wrapper prepares shaders before opening the scan UI. An empty cache can take more than 10 minutes to build. Later launches reuse the translated shader source and Metal archives. Follow `Logs/prewarm.log` for progress. |
 | Wi-Fi scan shows no networks or blank SSIDs | Enable **Location Services** for **Bambu Scan** in **System Settings → Privacy & Security → Location Services**. |
 | Internet drops while connected to the scanner | Expected: Wi-Fi is joined to the scanner's hotspot. Use wired Ethernet if you need both. |
 | Shader errors after a macOS update | Click **Clear Metal Shader Cache** in the menu bar and relaunch. |
-| 3D view draws wrongly or crashes on the GPU | Start with CPU rendering: `open --env BAMBUSCAN_GL=llvmpipe "/Applications/Bambu Scan.app"`. |
+| 3D view draws wrongly or crashes on the GPU | Start with CPU rendering: `open --env BAMBUSCAN_GL=llvmpipe "/Applications/Bambu Scan (macport).app"`. |
 
 ## Build from source
 
@@ -102,7 +102,7 @@ You need an Apple Silicon Mac (macOS 14+) with Xcode Command Line Tools, [Rust](
 
 # Run compiler tests and headless smoke check
 cargo test
-"./dist/Bambu Scan.app/Contents/MacOS/BambuScanLauncher" --headless-smoke
+"./dist/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher" --headless-smoke
 ```
 
 ## What this repo does
@@ -119,8 +119,10 @@ Bambu Scan doesn't work on macOS under plain Wine. This repo fixes each problem:
 | VRAM check fails on Unified Memory | Replacement `gpu_info.dll` reporting Unified Memory capacity | [`wine-dlls/gpu_info/`](wine-dlls/gpu_info/) |
 | Missing C11 threading symbols under Wine | Minimal `vcruntime140_threads.dll` backed by Win32 primitives | [`wine-dlls/vcruntime140_threads/`](wine-dlls/vcruntime140_threads/) |
 
-Technical audits and benchmarks are in [`docs/`](docs/).
+The hardware test checklist is in [`docs/`](docs/).
 
 ## License
 
-The official Windows installer provides Bambu Scan under its own terms. Bundled third-party components (Wine, Mesa, and LLVM) keep their own licenses. See [`packaging/MESA_NOTICE.txt`](packaging/MESA_NOTICE.txt).
+This wrapper's own code is under the [MIT License](LICENSE). It contains no Bambu Lab code or assets: the Windows app, its DLLs, models and icon are imported from the user's own copy of the official installer and stay under Bambu Lab's terms. "Bambu Lab" and "Bambu Scan" are trademarks of their owner and are used here only to name the software this wrapper runs.
+
+Bundled third-party components keep their own licenses: Wine (LGPL-2.1, see [`packaging/WINE_NOTICE.txt`](packaging/WINE_NOTICE.txt)) and Mesa with LLVM (see [`packaging/MESA_NOTICE.txt`](packaging/MESA_NOTICE.txt)).

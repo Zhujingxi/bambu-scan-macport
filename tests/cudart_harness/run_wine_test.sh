@@ -5,8 +5,8 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SOCK="/tmp/bambuscan_test_$$.sock"
 ENGINE="$ROOT/build/metal-runtime/bambuscan-engine-metal"
 if [ -z "${WINE_BIN:-}" ]; then
-    if [ -x "$ROOT/dist/Bambu Scan.app/Contents/Resources/wine/bin/wine" ]; then
-        WINE_BIN="$ROOT/dist/Bambu Scan.app/Contents/Resources/wine/bin/wine"
+    if [ -x "$ROOT/dist/Bambu Scan (macport).app/Contents/Resources/wine/bin/wine" ]; then
+        WINE_BIN="$ROOT/dist/Bambu Scan (macport).app/Contents/Resources/wine/bin/wine"
     else
         WINE_BIN="$HOME/Library/Application Support/BambuScan/BuildCache/Wine/Wine Stable.app/Contents/Resources/wine/bin/wine"
     fi
