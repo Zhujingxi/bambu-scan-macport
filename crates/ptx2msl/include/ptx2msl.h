@@ -65,6 +65,9 @@ typedef struct PtxModuleResult {
 /* Compile a NUL-terminated PTX 8.x source string into a complete MSL module. */
 PtxModuleResult *ptx2msl_compile_module(const char *ptx_source);
 
+/* msl_path is keyed by PTX content and translator version, or NULL to bypass caching. */
+PtxModuleResult *ptx2msl_compile_module_cached(const char *ptx_source, const char *msl_path);
+
 /* Free everything allocated by ptx2msl_compile_module. */
 void ptx2msl_free_result(PtxModuleResult *result);
 
