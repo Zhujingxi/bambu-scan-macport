@@ -1,0 +1,546 @@
+import Darwin
+import Foundation
+
+enum WineManagerError: LocalizedError {
+    case appNotInstalled(String)
+    case wineMissing(String)
+    case engineMissing(String)
+    case engineFailedToStart(String)
+    case wineBootFailed(Int32, String)
+    case registrySetupFailed(Int32, String)
+    case launchFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .appNotInstalled(let path):
+            return "Bambu Scan.exe is not installed at \(path)."
+        case .wineMissing(let msg):
+            return "Bundled Wine runtime not found: \(msg)"
+        case .engineMissing(let msg):
+            return "Native Metal engine (bambuscan-engine) not found: \(msg)"
+        case .engineFailedToStart(let msg):
+            return "Native Metal engine failed to become ready: \(msg)"
+        case .wineBootFailed(let code, let log):
+            return "wineboot -u failed with exit code \(code). Log: \(log)"
+        case .registrySetupFailed(let code, let log):
+            return "Wine registry override setup failed with exit code \(code). Log: \(log)"
+        case .launchFailed(let msg):
+            return "Failed to launch Bambu Scan under Wine: \(msg)"
+        }
+    }
+}
+
+/// Manages `bambuscan-engine`, Wine prefix initialization, Z:/UserFiles/D: hygiene, and launching Bambu Scan.exe.
+final class WineManager: @unchecked Sendable {
+    static let shared = WineManager()
+
+    private let paths = AppPaths.shared
+    private let lock = NSLock()
+    private var engineProcess: Process?
+    private var wineProcess: Process?
+
+    private init() {}
+
+    func buildWineEnvironment(dllOverrides: String? = nil) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["WINEPREFIX"] = paths.winePrefixDir.path
+        env["WINEARCH"] = "win64"
+        env["WINEDLLOVERRIDES"] = dllOverrides
+            ?? "winemenubuilder.exe=d;mscoree=d;mshtml=d;cudart64_12=b;rc_super_resolution=b;wlanapi=b;nvinfer_10=b;gpu_info=b;vcruntime140_threads=b;opengl32=n,b"
+        if let customDebug = env["BAMBUSCAN_WINEDEBUG"], !customDebug.isEmpty {
+            env["WINEDEBUG"] = customDebug
+        } else {
+            env["WINEDEBUG"] = "-all"
+        }
+        env["DXMT_ENABLE_NVEXT"] = "0"
+        env["MTL_SHADER_VALIDATION"] = "0"
+        env["BAMBUSCAN_ENGINE_SOCK"] = paths.engineSocketPath
+        env["BAMBUSCAN_SR_MODE"] = "metal"
+        env["BAMBUSCAN_METAL_CACHE"] = paths.metalCacheDir.path
+        env["BAMBUSCAN_WLAN_PROFILES"] = paths.wlanProfilesDir.path
+        if let engineURL = paths.bundledEngineURL() {
+            env["BAMBUSCAN_ENGINE_BIN"] = engineURL.path
+        }
+        return env
+    }
+
+    /// Initializes the Wine prefix with `wineboot -u`, injects DLL overrides, and enforces strict Z:/UserFiles/D: symlink hygiene.
+    func preparePrefix() throws {
+        try paths.ensureBaseDirectories()
+
+        guard let wineURL = paths.wineBinaryURL() else {
+            throw WineManagerError.wineMissing("Expected Contents/Resources/wine/bin/wine")
+        }
+
+        // Enforce hygiene pre-boot as well as post-boot.
+        try applyFilesystemHygiene()
+
+        let initMarker = paths.winePrefixDir.appendingPathComponent(".bambuscan_prefix_initialized")
+        let systemReg = paths.winePrefixDir.appendingPathComponent("system.reg")
+        let userReg = paths.winePrefixDir.appendingPathComponent("user.reg")
+        let needsBoot = !FileManager.default.fileExists(atPath: initMarker.path)
+            || !FileManager.default.fileExists(atPath: systemReg.path)
+            || !FileManager.default.fileExists(atPath: userReg.path)
+
+        let initLogURL = paths.logsDir.appendingPathComponent("wine-init.log")
+        if needsBoot {
+            let bootEnv = buildWineEnvironment(dllOverrides: "winemenubuilder.exe=d;mscoree=d;mshtml=d")
+            let (rc, out) = try runAndCapture(
+                executable: wineURL,
+                arguments: ["wineboot", "-u"],
+                environment: bootEnv,
+                workingDirectory: paths.winePrefixDir
+            )
+            try? out.write(to: initLogURL, atomically: true, encoding: .utf8)
+            guard rc == 0 else {
+                throw WineManagerError.wineBootFailed(rc, out)
+            }
+            // Wait briefly for initial wineserver flush
+            if let wineserver = paths.wineserverBinaryURL() {
+                _ = try? runAndCapture(executable: wineserver, arguments: ["-w"], environment: bootEnv, workingDirectory: paths.winePrefixDir)
+            }
+            try applyRegistryOverrides(wineURL: wineURL)
+            try Data("initialized\n".utf8).write(to: initMarker, options: .atomic)
+        } else {
+            // Ensure registry overrides remain intact if user.reg lacks our entries
+            if let regText = try? String(contentsOf: userReg, encoding: .utf8),
+               (!regText.contains("\"cudart64_12\"=\"builtin\"")
+                || !regText.contains("\"gpu_info\"=\"builtin\"")
+                || !regText.contains("\"Personal\"=\"E:\\\\\"")) {
+                try applyRegistryOverrides(wineURL: wineURL)
+            }
+        }
+
+        try applyFilesystemHygiene()
+    }
+
+    /// Ensures:
+    /// 1. `dosdevices/z:` points to `RestrictedRoot/` (NOT `/`)
+    /// 2. `dosdevices/d:` points to `SharedExports/` and `dosdevices/e:` points to `UserFiles/Documents/`
+    /// 3. `drive_c/users/<user>/{Desktop,Documents,Downloads,Pictures,Music,Videos}` are real local dirs inside `drive_c` (not symlinks to `$HOME/*` and not Wine reparse points that break `GetVolumeInformationW`)
+    func applyFilesystemHygiene() throws {
+        try paths.ensureBaseDirectories()
+        let fm = FileManager.default
+
+        let dosdevices = paths.winePrefixDir.appendingPathComponent("dosdevices", isDirectory: true)
+        try fm.createDirectory(at: dosdevices, withIntermediateDirectories: true)
+
+        let driveC = paths.winePrefixDir.appendingPathComponent("drive_c", isDirectory: true)
+        try fm.createDirectory(at: driveC, withIntermediateDirectories: true)
+
+        try replaceSymlink(at: dosdevices.appendingPathComponent("c:"), destinationPath: "../drive_c")
+        try replaceSymlink(at: dosdevices.appendingPathComponent("d:"), destinationPath: paths.sharedExportsDir.path)
+        try replaceSymlink(
+            at: dosdevices.appendingPathComponent("e:"),
+            destinationPath: paths.userFilesDir.appendingPathComponent("Documents", isDirectory: true).path
+        )
+        try replaceSymlink(at: dosdevices.appendingPathComponent("z:"), destinationPath: paths.restrictedRootDir.path)
+
+        let usersDir = driveC.appendingPathComponent("users", isDirectory: true)
+        try fm.createDirectory(at: usersDir, withIntermediateDirectories: true)
+
+        var userDirs: Set<String> = [NSUserName(), ProcessInfo.processInfo.userName, "Public"]
+        if let existingUsers = try? fm.contentsOfDirectory(atPath: usersDir.path) {
+            for name in existingUsers where !name.hasPrefix(".") {
+                userDirs.insert(name)
+            }
+        }
+
+        for user in userDirs where !user.isEmpty {
+            let userRoot = usersDir.appendingPathComponent(user, isDirectory: true)
+            try fm.createDirectory(at: userRoot, withIntermediateDirectories: true)
+            for folder in AppPaths.isolatedUserFolders {
+                let dirURL = userRoot.appendingPathComponent(folder, isDirectory: true)
+                if let attrs = try? fm.attributesOfItem(atPath: dirURL.path),
+                   let type = attrs[.type] as? FileAttributeType,
+                   type == .typeSymbolicLink {
+                    try fm.removeItem(at: dirURL)
+                }
+                try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            }
+        }
+        paths.keepRestrictedRootEmpty()
+    }
+
+    private func applyRegistryOverrides(wineURL: URL) throws {
+        let regContent = """
+        Windows Registry Editor Version 5.00
+
+        [HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]
+        "winemenubuilder.exe"=""
+        "cudart64_12"="builtin"
+        "rc_super_resolution"="builtin"
+        "wlanapi"="builtin"
+        "nvinfer_10"="builtin"
+        "gpu_info"="builtin"
+        "vcruntime140_threads"="builtin"
+
+        [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders]
+        "Personal"="E:\\\\"
+
+        [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders]
+        "Personal"="E:\\\\"
+
+        """
+        let tempReg = paths.runDir.appendingPathComponent("bambuscan-overrides.reg")
+        try regContent.write(to: tempReg, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tempReg) }
+
+        let env = buildWineEnvironment(dllOverrides: "winemenubuilder.exe=d;mscoree=d;mshtml=d")
+        let (rc, out) = try runAndCapture(
+            executable: wineURL,
+            arguments: ["regedit", "/S", tempReg.path],
+            environment: env,
+            workingDirectory: paths.winePrefixDir
+        )
+        if rc != 0 {
+            throw WineManagerError.registrySetupFailed(rc, out)
+        }
+    }
+
+    /// Starts native `arm64` `bambuscan-engine` (`--socket` + `--cache-dir`) and waits for `engine.sock` readiness.
+    func startEngineIfNeeded(timeoutSeconds: TimeInterval = 10.0) throws {
+        try paths.ensureBaseDirectories()
+
+        if pingEngineSocket(path: paths.engineSocketPath) {
+            return
+        }
+
+        if FileManager.default.fileExists(atPath: paths.engineSocketPath) {
+            try? FileManager.default.removeItem(at: paths.engineSocketURL)
+        }
+
+        guard let engineURL = paths.bundledEngineURL() else {
+            throw WineManagerError.engineMissing("Expected Contents/MacOS/bambuscan-engine")
+        }
+
+        let logURL = paths.logsDir.appendingPathComponent("engine.log")
+        FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        let logHandle = try FileHandle(forWritingTo: logURL)
+        try logHandle.truncate(atOffset: 0)
+
+        let proc = Process()
+        proc.executableURL = engineURL
+        proc.arguments = [
+            "--socket", paths.engineSocketPath,
+            "--cache-dir", paths.metalCacheDir.path,
+        ]
+        var env = ProcessInfo.processInfo.environment
+        env["BAMBUSCAN_ENGINE_SOCK"] = paths.engineSocketPath
+        env["BAMBUSCAN_METAL_CACHE"] = paths.metalCacheDir.path
+        env["MTL_SHADER_VALIDATION"] = "0"
+        proc.environment = env
+        proc.standardOutput = logHandle
+        proc.standardError = logHandle
+
+        try proc.run()
+        try? "\(proc.processIdentifier)\n".write(to: paths.enginePidFile, atomically: true, encoding: .utf8)
+
+        lock.lock()
+        engineProcess = proc
+        lock.unlock()
+
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if !proc.isRunning {
+                let logText = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+                throw WineManagerError.engineFailedToStart("Process exited with \(proc.terminationStatus): \(logText)")
+            }
+            if pingEngineSocket(path: paths.engineSocketPath) {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+
+        throw WineManagerError.engineFailedToStart("Timed out waiting for \(paths.engineSocketPath)")
+    }
+
+    /// Pre-warms Metal shader cache if `bambuscan-ptx-compile` is present and cache has no `.binarchive` yet.
+    func prewarmShaderCacheIfNeeded() {
+        guard let compilerURL = paths.bundledPtxCompileURL() else { return }
+        let fm = FileManager.default
+        let existing = (try? fm.contentsOfDirectory(atPath: paths.metalCacheDir.path)) ?? []
+        if existing.contains(where: { $0.hasSuffix(".binarchive") || $0.hasSuffix(".metallib") }) {
+            return
+        }
+        guard paths.isAppInstalled else { return }
+
+        let logURL = paths.logsDir.appendingPathComponent("prewarm.log")
+        fm.createFile(atPath: logURL.path, contents: nil)
+        guard let logHandle = try? FileHandle(forWritingTo: logURL) else { return }
+        defer { try? logHandle.close() }
+
+        let proc = Process()
+        proc.executableURL = compilerURL
+        proc.arguments = [
+            "--app-dir", paths.extractedAppDir.path,
+            "--cache-dir", paths.metalCacheDir.path,
+        ]
+        proc.standardOutput = logHandle
+        proc.standardError = logHandle
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            // Non-fatal pre-warm fallback; JIT compiler handles runtime PTX modules cleanly.
+        }
+    }
+
+    /// Copies bundled Mesa llvmpipe (OpenGL 4.6) next to `Bambu Scan.exe`: macOS OpenGL stops at 4.1 and
+    /// SceneRenderer's GLSL 440-460 shaders draw nothing there. `opengl32=n,b` loads it, else Wine's builtin.
+    private func installBundledMesa() throws {
+        guard let mesaDir = paths.bundledWineRootURL()?.appendingPathComponent("mesa", isDirectory: true) else { return }
+        let fm = FileManager.default
+        for name in ["opengl32.dll", "libgallium_wgl.dll"] {
+            let src = mesaDir.appendingPathComponent(name)
+            let dst = paths.extractedAppDir.appendingPathComponent(name)
+            guard fm.fileExists(atPath: src.path), !fm.contentsEqual(atPath: src.path, andPath: dst.path) else { continue }
+            try? fm.removeItem(at: dst)
+            try fm.copyItem(at: src, to: dst)
+        }
+    }
+
+    /// Starts engine, prepares Wine prefix & hygiene, pre-warms cache, and launches `Bambu Scan.exe`.
+    func launchBambuScan(onTermination: @escaping @Sendable (Int32) -> Void) throws {
+        guard paths.isAppInstalled else {
+            throw WineManagerError.appNotInstalled(paths.bambuScanExe.path)
+        }
+        guard let wineURL = paths.wineBinaryURL() else {
+            throw WineManagerError.wineMissing("Expected Contents/Resources/wine/bin/wine")
+        }
+
+        try startEngineIfNeeded()
+        try preparePrefix()
+        try installBundledMesa()
+        prewarmShaderCacheIfNeeded()
+
+        let wineLogURL = paths.logsDir.appendingPathComponent("wine.log")
+        FileManager.default.createFile(atPath: wineLogURL.path, contents: nil)
+        let logHandle = try FileHandle(forWritingTo: wineLogURL)
+        try logHandle.truncate(atOffset: 0)
+
+        let proc = Process()
+        proc.executableURL = wineURL
+        proc.arguments = ["C:\\BambuScan\\Bambu Scan.exe"]
+        proc.environment = buildWineEnvironment()
+        proc.currentDirectoryURL = paths.extractedAppDir
+        proc.standardOutput = logHandle
+        proc.standardError = logHandle
+
+        proc.terminationHandler = { [weak self] finished in
+            try? logHandle.close()
+            self?.lock.lock()
+            if self?.wineProcess === finished {
+                self?.wineProcess = nil
+            }
+            self?.lock.unlock()
+            onTermination(finished.terminationStatus)
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            try? logHandle.close()
+            throw WineManagerError.launchFailed(error.localizedDescription)
+        }
+
+        lock.lock()
+        wineProcess = proc
+        lock.unlock()
+    }
+
+    /// Runs headless verification: preflight, engine startup + socket readiness, Wine prefix & hygiene, and Wine cmd smoke check.
+    func runHeadlessSmoke() throws -> [String] {
+        var report: [String] = []
+        let preflight = Preflight.run()
+        report.append("Preflight: arch=\(preflight.architectureName), metal3=\(preflight.supportsMetal3) (\(preflight.metalDeviceName ?? "none")), rosetta=\(preflight.rosettaInstalled)")
+        guard preflight.isAppleSilicon else {
+            throw WineManagerError.launchFailed("Apple Silicon arm64 required (got \(preflight.architectureName))")
+        }
+        guard preflight.supportsMetal3 else {
+            throw WineManagerError.launchFailed("Metal 3 GPU required")
+        }
+
+        try paths.ensureBaseDirectories()
+        try applyFilesystemHygiene()
+        report.append("Hygiene: Z:\\ -> \(paths.restrictedRootDir.path), D:\\ -> \(paths.sharedExportsDir.path), E:\\ -> Documents (UserFiles isolated)")
+
+        if paths.bundledEngineURL() != nil {
+            try startEngineIfNeeded()
+            report.append("Engine: ready at \(paths.engineSocketPath)")
+        } else {
+            throw WineManagerError.engineMissing("bambuscan-engine binary not found")
+        }
+
+        if paths.wineBinaryURL() != nil {
+            guard preflight.rosettaInstalled else {
+                throw WineManagerError.launchFailed("Rosetta 2 is required for Wine x86_64 execution")
+            }
+            try preparePrefix()
+            report.append("WinePrefix: initialized at \(paths.winePrefixDir.path)")
+
+            guard let wineURL = paths.wineBinaryURL() else {
+                throw WineManagerError.wineMissing("wine binary disappeared")
+            }
+            let (rc, out) = try runAndCapture(
+                executable: wineURL,
+                arguments: ["cmd", "/c", "echo WINE_SMOKE_OK"],
+                environment: buildWineEnvironment(),
+                workingDirectory: paths.winePrefixDir
+            )
+            if rc != 0 || !out.contains("WINE_SMOKE_OK") {
+                throw WineManagerError.launchFailed("Wine smoke command failed (exit \(rc)): \(out)")
+            }
+            report.append("WineSmoke: cmd echo passed")
+        } else {
+            throw WineManagerError.wineMissing("Wine runtime not found")
+        }
+
+        shutdownAll()
+        report.append("Shutdown: clean")
+        return report
+    }
+
+    /// Cleanly terminates Wine (`wineserver -k`), `bambuscan-engine`, and cleans up `Run/` socket files.
+    func shutdownAll() {
+        lock.lock()
+        let activeWine = wineProcess
+        let activeEngine = engineProcess
+        wineProcess = nil
+        engineProcess = nil
+        lock.unlock()
+
+        if let activeWine, activeWine.isRunning {
+            activeWine.terminate()
+            waitForExit(activeWine, timeout: 2.0)
+        }
+
+        if let wineserverURL = paths.wineserverBinaryURL(),
+           FileManager.default.fileExists(atPath: paths.winePrefixDir.path) {
+            _ = try? runAndCapture(
+                executable: wineserverURL,
+                arguments: ["-k"],
+                environment: buildWineEnvironment(),
+                workingDirectory: paths.winePrefixDir
+            )
+        }
+
+        if let activeEngine, activeEngine.isRunning {
+            activeEngine.terminate()
+            if !waitForExit(activeEngine, timeout: 2.0) {
+                kill(activeEngine.processIdentifier, SIGKILL)
+            }
+        } else if let pidStr = try? String(contentsOf: paths.enginePidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                  let pid = Int32(pidStr), pid > 0 {
+            kill(pid, SIGTERM)
+            Thread.sleep(forTimeInterval: 0.3)
+            kill(pid, SIGKILL)
+        }
+
+        try? FileManager.default.removeItem(at: paths.engineSocketURL)
+        try? FileManager.default.removeItem(at: paths.enginePidFile)
+    }
+
+    /// Shuts down runtime processes and removes `~/Library/Application Support/BambuScan/` completely.
+    func resetAppData() throws {
+        shutdownAll()
+        if FileManager.default.fileExists(atPath: paths.baseDir.path) {
+            try FileManager.default.removeItem(at: paths.baseDir)
+        }
+    }
+
+    func pingEngineSocket(path: String) -> Bool {
+        guard path.utf8.count < 104 else { return false }
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8CString)
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawPtr in
+            let dst = rawPtr.bindMemory(to: CChar.self)
+            for i in 0..<min(bytes.count, dst.count) {
+                dst[i] = bytes[i]
+            }
+        }
+
+        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, len)
+            }
+        }
+        guard rc == 0 else { return false }
+
+        // Send BsMsgHeader for BS_CMD_PING (32 bytes): magic=0x42534331, version=1, cmd=2
+        var hdr = [UInt8](repeating: 0, count: 32)
+        func writeU32(_ val: UInt32, at offset: Int) {
+            hdr[offset] = UInt8(val & 0xFF)
+            hdr[offset + 1] = UInt8((val >> 8) & 0xFF)
+            hdr[offset + 2] = UInt8((val >> 16) & 0xFF)
+            hdr[offset + 3] = UInt8((val >> 24) & 0xFF)
+        }
+        writeU32(0x42534331, at: 0)
+        writeU32(1, at: 4)
+        writeU32(2, at: 8) // BS_CMD_PING
+        hdr[16] = 1        // request_id = 1
+
+        let written = hdr.withUnsafeBytes { ptr in
+            Darwin.write(fd, ptr.baseAddress, ptr.count)
+        }
+        guard written == 32 else { return true } // Connected cleanly even if peer only tests accept
+
+        var resp = [UInt8](repeating: 0, count: 32)
+        let nread = resp.withUnsafeMutableBytes { ptr in
+            Darwin.read(fd, ptr.baseAddress, ptr.count)
+        }
+        if nread >= 16 {
+            let magic = UInt32(resp[0]) | (UInt32(resp[1]) << 8) | (UInt32(resp[2]) << 16) | (UInt32(resp[3]) << 24)
+            return magic == 0x42534331
+        }
+        return true
+    }
+
+    private func replaceSymlink(at linkURL: URL, destinationPath: String) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: linkURL.path) || (try? fm.attributesOfItem(atPath: linkURL.path)) != nil {
+            if let existingDest = try? fm.destinationOfSymbolicLink(atPath: linkURL.path),
+               existingDest == destinationPath {
+                return
+            }
+            try fm.removeItem(at: linkURL)
+        }
+        try fm.createSymbolicLink(atPath: linkURL.path, withDestinationPath: destinationPath)
+    }
+
+    @discardableResult
+    private func waitForExit(_ proc: Process, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return !proc.isRunning
+    }
+
+    private func runAndCapture(
+        executable: URL,
+        arguments: [String],
+        environment: [String: String],
+        workingDirectory: URL
+    ) throws -> (Int32, String) {
+        let proc = Process()
+        proc.executableURL = executable
+        proc.arguments = arguments
+        proc.environment = environment
+        proc.currentDirectoryURL = workingDirectory
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        try proc.run()
+        proc.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let text = String(data: data, encoding: .utf8) ?? ""
+        return (proc.terminationStatus, text)
+    }
+}

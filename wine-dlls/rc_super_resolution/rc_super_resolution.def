@@ -1,0 +1,14 @@
+LIBRARY rc_super_resolution.dll
+EXPORTS
+    "??0NAFNet@IR@@QEAA@AEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z"=wrap_nafnet_ctor_path
+    "??0NAFNet@IR@@QEAA@XZ"=wrap_nafnet_ctor_default
+    "??0ResrGan@SR@@QEAA@AEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z"=wrap_resrgan_ctor_path
+    "??0ResrGan@SR@@QEAA@XZ"=wrap_resrgan_ctor_default
+    "??1NAFNet@IR@@QEAA@XZ"=wrap_nafnet_dtor
+    "??1ResrGan@SR@@QEAA@XZ"=wrap_resrgan_dtor
+    "??4NAFNet@IR@@QEAAAEAV01@AEBV01@@Z"=wrap_nafnet_assign
+    "??4ResrGan@SR@@QEAAAEAV01@AEBV01@@Z"=wrap_resrgan_assign
+    "?init@NAFNet@IR@@QEAAXAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z"=wrap_nafnet_init
+    "?init@ResrGan@SR@@QEAAXAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z"=wrap_resrgan_init
+    "?process@NAFNet@IR@@QEAAXPEBEPEAEHH@Z"=wrap_nafnet_process
+    "?process@ResrGan@SR@@QEAAXPEBEPEAEHH@Z"=wrap_resrgan_process

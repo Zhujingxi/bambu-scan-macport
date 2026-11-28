@@ -1,0 +1,2003 @@
+#import <CommonCrypto/CommonDigest.h>
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "bs_metal_server.h"
+#include "../../crates/ptx2msl/include/ptx2msl.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <mach/mach_time.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+static uint64_t bs_align_up_64(uint64_t v, uint64_t a) {
+    return (v + a - 1ull) & ~(a - 1ull);
+}
+
+static double bs_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1.0e6;
+}
+
+static NSString *bs_cache_dir(void) {
+    const char *env = getenv("BAMBUSCAN_METAL_CACHE");
+    if (env && env[0]) {
+        return [NSString stringWithUTF8String:env];
+    }
+    NSString *home = NSHomeDirectory();
+    return [home stringByAppendingPathComponent:@"Library/Application Support/BambuScan/Cache/Metal"];
+}
+
+static std::string bs_sha256_hex(const uint8_t *data, size_t len, const char *extra1, const char *extra2) {
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    CC_SHA256_Update(&ctx, data, (CC_LONG)len);
+    if (extra1) {
+        CC_SHA256_Update(&ctx, extra1, (CC_LONG)strlen(extra1));
+    }
+    if (extra2) {
+        CC_SHA256_Update(&ctx, extra2, (CC_LONG)strlen(extra2));
+    }
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+        snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    }
+    hex[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
+    return std::string(hex);
+}
+
+struct BsSlab {
+    uint64_t       slab_id;
+    int            fd;
+    void          *cpu_ptr;
+    uint64_t       size_bytes;
+    uint64_t       gpu_va;
+    id<MTLBuffer>  mtl_buf;
+};
+
+struct BsSymbol {
+    std::string name;
+    uint64_t    offset;
+    uint64_t    size_bytes;
+    uint32_t    space;
+};
+
+struct BsVisibleFnUnit {
+    std::string     name;
+    std::string     msl_source;
+    id<MTLLibrary>  library;
+    id<MTLFunction> bin_fn;
+    bool            attempted;
+    std::string     error;
+};
+
+struct BsCompileUnit {
+    std::string    msl_source;
+    id<MTLLibrary> library;
+    bool           attempted;
+    std::string    error;
+};
+
+struct BsKernel {
+    uint64_t                    handle;
+    uint64_t                    module_id;
+    uint32_t                    unit_idx;
+    std::string                 name;
+    std::string                 msl_name;
+    id<MTLComputePipelineState> pso;
+    id<MTLVisibleFunctionTable> vft;
+    std::vector<uint32_t>       reach_vis_fns;
+    uint32_t                    param_total_bytes;
+    uint32_t                    static_shared_bytes;
+    uint32_t                    spilled_shared_bytes;
+    uint32_t                    local_bytes;
+    uint32_t                    max_threads_per_block;
+    uint32_t                    uses_dyn_shared;
+    uint32_t                    uses_surfaces;
+    uint32_t                    uses_locks;
+    uint32_t                    compile_ok;
+};
+
+struct BsModule {
+    uint64_t                         module_id;
+    id<MTLLibrary>                   library;
+    id<MTLBuffer>                    const_buf;
+    uint64_t                         const_gpu_va;
+    uint64_t                         const_size_bytes;
+    std::string                      bin_archive_path;
+    std::vector<BsVisibleFnUnit>     vis_fns;
+    std::unordered_map<std::string, uint32_t> vis_fn_index;
+    std::vector<BsCompileUnit>       units;
+    std::unordered_map<std::string, BsSymbol> symbols;
+    std::vector<uint64_t>            kernel_handles;
+};
+
+struct BsStream {
+    uint64_t              stream_id;
+    id<MTLCommandQueue>   queue;
+    id<MTLCommandBuffer>  last_cmd_buf;
+};
+
+struct BsEvent {
+    uint64_t              event_id;
+    uint32_t              flags;
+    id<MTLCommandBuffer>  recorded_cmd_buf;
+    uint64_t              recorded_seq;
+    double                fallback_wall_ms;
+    bool                  recorded;
+};
+
+struct BsArray {
+    uint64_t      array_id;
+    uint64_t      slab_id;
+    uint64_t      gpu_va;
+    uint32_t      width;
+    uint32_t      height;
+    uint32_t      depth;
+    uint32_t      pitch_bytes;
+    uint32_t      element_bytes;
+    uint32_t      channels;
+    uint32_t      format_kind;
+    id<MTLBuffer> mtl_buf;
+};
+
+struct BsSurface {
+    uint64_t      handle; // equals desc_gpu_va
+    id<MTLBuffer> desc_buf;
+};
+
+struct BsMetalContext {
+    pthread_mutex_t                           lock;
+    id<MTLDevice>                             device;
+    id<MTLCommandQueue>                       default_queue;
+    id<MTLSharedEvent>                        shared_event;
+    uint64_t                                  next_shared_event_val;
+    id<MTLBuffer>                             locks_buf;
+    id<MTLBuffer>                             dummy_const_buf;
+    id<MTLBuffer>                             dummy_surfaces_buf;
+    id<MTLBuffer>                             spill_smem_buf;
+    id<MTLBuffer>                             spill_lmem_buf;
+    uint64_t                                  next_slab_id;
+    uint64_t                                  next_kernel_handle;
+    uint64_t                                  next_stream_id;
+    uint64_t                                  next_event_id;
+    uint64_t                                  next_array_id;
+    std::unordered_map<uint64_t, BsSlab>      slabs;
+    std::unordered_map<uint64_t, BsModule>    modules;
+    std::unordered_map<uint64_t, BsKernel>    kernels;
+    std::unordered_map<uint64_t, BsStream>    streams;
+    std::unordered_map<uint64_t, BsEvent>     events;
+    std::unordered_map<uint64_t, BsArray>     arrays;
+    std::unordered_map<uint64_t, BsSurface>   surfaces;
+};
+
+static bool bs_find_buf_for_va(BsMetalContext *ctx, uint64_t va, id<MTLBuffer> __strong *out_buf, uint64_t *out_off) {
+    for (const auto &kv : ctx->slabs) {
+        const BsSlab &s = kv.second;
+        if (va >= s.gpu_va && va < s.gpu_va + s.size_bytes) {
+            *out_buf = s.mtl_buf;
+            *out_off = va - s.gpu_va;
+            return true;
+        }
+    }
+    for (const auto &kv : ctx->arrays) {
+        const BsArray &a = kv.second;
+        uint64_t sz = a.mtl_buf.length;
+        if (va >= a.gpu_va && va < a.gpu_va + sz) {
+            *out_buf = a.mtl_buf;
+            *out_off = va - a.gpu_va;
+            return true;
+        }
+    }
+    for (const auto &kv : ctx->modules) {
+        const BsModule &m = kv.second;
+        if (m.const_buf && va >= m.const_gpu_va && va < m.const_gpu_va + m.const_size_bytes) {
+            *out_buf = m.const_buf;
+            *out_off = va - m.const_gpu_va;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool bs_create_shm_slab(BsMetalContext *ctx, uint64_t req_size, BsSlab *out_slab, int *out_send_fd) {
+    uint64_t aligned = bs_align_up_64(req_size == 0 ? BAMBUSCAN_PAGE_SIZE : req_size, BAMBUSCAN_PAGE_SIZE);
+    uint64_t sid = ctx->next_slab_id++;
+
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/.bs_shm_%d_%llu.bin", getpid(), (unsigned long long)sid);
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return false;
+    unlink(path);
+
+    if (ftruncate(fd, (off_t)aligned) != 0) {
+        close(fd);
+        return false;
+    }
+    void *ptr = mmap(NULL, (size_t)aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        close(fd);
+        return false;
+    }
+
+    id<MTLBuffer> buf = [ctx->device newBufferWithBytesNoCopy:ptr
+                                                      length:(NSUInteger)aligned
+                                                     options:MTLResourceStorageModeShared
+                                                 deallocator:nil];
+    if (!buf) {
+        munmap(ptr, (size_t)aligned);
+        close(fd);
+        return false;
+    }
+
+    int send_fd = dup(fd);
+    if (send_fd < 0) {
+        buf = nil;
+        munmap(ptr, (size_t)aligned);
+        close(fd);
+        return false;
+    }
+
+    out_slab->slab_id = sid;
+    out_slab->fd = fd;
+    out_slab->cpu_ptr = ptr;
+    out_slab->size_bytes = aligned;
+    out_slab->gpu_va = buf.gpuAddress;
+    out_slab->mtl_buf = buf;
+    *out_send_fd = send_fd;
+    return true;
+}
+
+static void bs_free_slab(BsSlab &s) {
+    s.mtl_buf = nil;
+    if (s.cpu_ptr && s.cpu_ptr != MAP_FAILED) {
+        munmap(s.cpu_ptr, (size_t)s.size_bytes);
+    }
+    if (s.fd >= 0) {
+        close(s.fd);
+    }
+}
+
+extern "C" BsMetalContext *bs_metal_context_create(void) {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return nullptr;
+        BsMetalContext *ctx = new BsMetalContext();
+        pthread_mutex_init(&ctx->lock, nullptr);
+        ctx->device = dev;
+        ctx->default_queue = [dev newCommandQueue];
+        ctx->shared_event = [dev newSharedEvent];
+        ctx->next_shared_event_val = 1;
+        ctx->locks_buf = [dev newBufferWithLength:(4096 * sizeof(uint32_t)) options:MTLResourceStorageModeShared];
+        memset(ctx->locks_buf.contents, 0, ctx->locks_buf.length);
+        ctx->dummy_const_buf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        memset(ctx->dummy_const_buf.contents, 0, 256);
+        ctx->dummy_surfaces_buf = [dev newBufferWithLength:sizeof(BsSurfaceDesc) options:MTLResourceStorageModeShared];
+        memset(ctx->dummy_surfaces_buf.contents, 0, sizeof(BsSurfaceDesc));
+        ctx->spill_smem_buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        memset(ctx->spill_smem_buf.contents, 0, 4096);
+        ctx->spill_lmem_buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        memset(ctx->spill_lmem_buf.contents, 0, 4096);
+        ctx->next_slab_id = 1;
+        ctx->next_kernel_handle = 1;
+        ctx->next_stream_id = 1;
+        ctx->next_event_id = 1;
+        ctx->next_array_id = 1;
+
+        BsStream def_stream;
+        def_stream.stream_id = 0;
+        def_stream.queue = ctx->default_queue;
+        def_stream.last_cmd_buf = nil;
+        ctx->streams[0] = def_stream;
+        return ctx;
+    }
+}
+
+extern "C" void bs_metal_context_destroy(BsMetalContext *ctx) {
+    if (!ctx) return;
+    @autoreleasepool {
+        pthread_mutex_lock(&ctx->lock);
+        for (auto &kv : ctx->streams) {
+            if (kv.second.last_cmd_buf) {
+                [kv.second.last_cmd_buf waitUntilCompleted];
+            }
+        }
+        for (auto &kv : ctx->slabs) {
+            bs_free_slab(kv.second);
+        }
+        ctx->slabs.clear();
+        ctx->modules.clear();
+        ctx->kernels.clear();
+        ctx->streams.clear();
+        ctx->events.clear();
+        ctx->arrays.clear();
+        ctx->surfaces.clear();
+        ctx->spill_smem_buf = nil;
+        ctx->spill_lmem_buf = nil;
+        pthread_mutex_unlock(&ctx->lock);
+        pthread_mutex_destroy(&ctx->lock);
+        delete ctx;
+    }
+}
+
+static bool bs_is_ident_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+static void bs_scan_fn_refs(const std::string &code, const std::string &self_name, std::vector<std::string> &out) {
+    std::unordered_set<std::string> seen;
+    size_t pos = 0;
+    while ((pos = code.find("_fn_", pos)) != std::string::npos) {
+        if (pos > 0 && bs_is_ident_char(code[pos - 1])) {
+            pos += 4;
+            continue;
+        }
+        size_t end = pos + 4;
+        while (end < code.size() && bs_is_ident_char(code[end])) {
+            end++;
+        }
+        std::string nm = code.substr(pos, end - pos);
+        if (nm != self_name && seen.insert(nm).second) {
+            out.push_back(std::move(nm));
+        }
+        pos = end;
+    }
+}
+
+struct ParsedMslModule {
+    std::string preamble_core;
+    std::vector<std::string> vis_fn_order;
+    std::unordered_map<std::string, std::string> vis_fn_defs;
+    std::unordered_map<std::string, std::vector<std::string>> fn_callees;
+    std::unordered_map<std::string, std::string> kernel_bodies;
+};
+
+static bool bs_parse_msl_module(const std::string &msl_full, ParsedMslModule &out) {
+    size_t first_vis_fn = msl_full.find("\n[[visible]] void _fn_");
+    size_t first_k = msl_full.find("\nkernel void ");
+    size_t body_start = std::min(
+        first_vis_fn == std::string::npos ? msl_full.size() : first_vis_fn + 1,
+        first_k == std::string::npos ? msl_full.size() : first_k + 1
+    );
+    out.preamble_core = msl_full.substr(0, body_start);
+
+    // Parse [[visible]] void _fn_* definitions before kernels in VFT declaration order
+    size_t fn_section_end = (first_k == std::string::npos) ? msl_full.size() : first_k + 1;
+    size_t pos = body_start;
+    while (pos < fn_section_end) {
+        while (pos < fn_section_end && (msl_full[pos] == '\n' || msl_full[pos] == '\r')) {
+            pos++;
+        }
+        if (pos >= fn_section_end) break;
+        static const char kVisPrefix[] = "[[visible]] void _fn_";
+        if (msl_full.compare(pos, sizeof(kVisPrefix) - 1, kVisPrefix) != 0) {
+            size_t nl = msl_full.find('\n', pos);
+            pos = (nl == std::string::npos) ? fn_section_end : nl + 1;
+            continue;
+        }
+        size_t name_start = pos + 17; // points at "_fn_..."
+        size_t lp = msl_full.find('(', name_start);
+        size_t nl = msl_full.find('\n', pos);
+        if (lp == std::string::npos || nl == std::string::npos) break;
+        std::string fn_name = msl_full.substr(name_start, lp - name_start);
+        size_t end_brace = msl_full.find("\n}\n", nl);
+        size_t end_pos = (end_brace == std::string::npos) ? fn_section_end : end_brace + 3;
+        std::string def = msl_full.substr(pos, end_pos - pos);
+        std::vector<std::string> refs;
+        bs_scan_fn_refs(def, fn_name, refs);
+        out.vis_fn_order.push_back(fn_name);
+        out.vis_fn_defs[fn_name] = std::move(def);
+        out.fn_callees[fn_name] = std::move(refs);
+        pos = end_pos;
+    }
+
+    if (first_k != std::string::npos) {
+        size_t kpos = first_k + 1;
+        while (kpos < msl_full.size()) {
+            size_t nxt = msl_full.find("\nkernel void ", kpos + 1);
+            std::string chunk = (nxt == std::string::npos)
+                ? msl_full.substr(kpos)
+                : msl_full.substr(kpos, nxt - kpos + 1);
+            size_t lp = chunk.find('(');
+            if (lp != std::string::npos && lp > 12) {
+                std::string kname = chunk.substr(12, lp - 12);
+                out.kernel_bodies[kname] = std::move(chunk);
+            }
+            if (nxt == std::string::npos) break;
+            kpos = nxt + 1;
+        }
+    }
+    return true;
+}
+
+static void bs_compute_transitive_fns(
+    const ParsedMslModule &pm,
+    const std::string &kernel_body,
+    std::set<std::string> &out_fns
+) {
+    std::vector<std::string> raw;
+    bs_scan_fn_refs(kernel_body, "", raw);
+    std::vector<std::string> queue;
+    for (const auto &s : raw) {
+        if (pm.vis_fn_defs.find(s) != pm.vis_fn_defs.end() && out_fns.insert(s).second) {
+            queue.push_back(s);
+        }
+    }
+
+    size_t idx = 0;
+    while (idx < queue.size()) {
+        std::string cur = queue[idx++];
+        auto it = pm.fn_callees.find(cur);
+        if (it == pm.fn_callees.end()) continue;
+        for (const auto &nxt : it->second) {
+            if (pm.vis_fn_defs.find(nxt) != pm.vis_fn_defs.end() && out_fns.insert(nxt).second) {
+                queue.push_back(nxt);
+            }
+        }
+    }
+}
+
+static std::string bs_build_unit_msl(
+    const ParsedMslModule &pm,
+    const std::vector<std::string> &kernel_names
+) {
+    size_t cap = pm.preamble_core.size() + 4096;
+    for (const auto &kn : kernel_names) {
+        auto kit = pm.kernel_bodies.find(kn);
+        if (kit != pm.kernel_bodies.end()) cap += kit->second.size() + 2;
+    }
+
+    std::string out;
+    out.reserve(cap);
+    out.append(pm.preamble_core);
+    out.push_back('\n');
+    for (const auto &kn : kernel_names) {
+        auto kit = pm.kernel_bodies.find(kn);
+        if (kit != pm.kernel_bodies.end()) {
+            out.append(kit->second);
+            out.push_back('\n');
+        }
+    }
+    return out;
+}
+
+static void bs_compile_vis_fn_unit(
+    id<MTLDevice> dev,
+    BsVisibleFnUnit &vu,
+    id<MTLBinaryArchive> archive,
+    bool archiveExisted,
+    bool bypass_cache,
+    bool &hit_all,
+    bool &archiveDirty,
+    std::string &out_err
+) {
+    NSString *srcNs = [NSString stringWithUTF8String:vu.msl_source.c_str()];
+    if (!srcNs) {
+        vu.attempted = true;
+        vu.error = "UTF-8 conversion failed for visible fn " + vu.name;
+        out_err = vu.error;
+        hit_all = false;
+        return;
+    }
+
+    MTLCompileOptions *opts = [MTLCompileOptions new];
+    opts.languageVersion = MTLLanguageVersion3_2;
+
+    NSError *lerr = nil;
+    id<MTLLibrary> vlib = nil;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        lerr = nil;
+        vlib = [dev newLibraryWithSource:srcNs options:opts error:&lerr];
+        if (vlib) break;
+        const char *msg = lerr ? lerr.localizedDescription.UTF8String : "";
+        if (!strstr(msg, "XPC_ERROR_CONNECTION_INTERRUPTED")) break;
+        usleep(250000);
+    }
+    if (!vlib) {
+        vu.attempted = true;
+        vu.error = lerr ? lerr.localizedDescription.UTF8String : ("newLibraryWithSource failed for " + vu.name);
+        out_err = vu.error;
+        hit_all = false;
+        return;
+    }
+    vu.library = vlib;
+    vu.attempted = true;
+
+    NSString *fnName = [NSString stringWithUTF8String:vu.name.c_str()];
+    NSError *ferr = nil;
+    id<MTLFunction> bfn = nil;
+
+    if (archive && archiveExisted && !bypass_cache) {
+        MTLFunctionDescriptor *wfd = [MTLFunctionDescriptor new];
+        wfd.name = fnName;
+        wfd.options = MTLFunctionOptionCompileToBinary | MTLFunctionOptionFailOnBinaryArchiveMiss;
+        wfd.binaryArchives = @[archive];
+        bfn = [vlib newFunctionWithDescriptor:wfd error:&ferr];
+        if (!bfn) hit_all = false;
+    }
+    if (!bfn) {
+        hit_all = false;
+        MTLFunctionDescriptor *cfd = [MTLFunctionDescriptor new];
+        cfd.name = fnName;
+        cfd.options = MTLFunctionOptionCompileToBinary;
+        if (archive) {
+            @synchronized(archive) {
+                NSError *aerr = nil;
+                if ([archive addFunctionWithDescriptor:cfd library:vlib error:&aerr]) {
+                    archiveDirty = true;
+                    cfd.binaryArchives = @[archive];
+                }
+            }
+        }
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            ferr = nil;
+            bfn = [vlib newFunctionWithDescriptor:cfd error:&ferr];
+            if (bfn) break;
+            const char *msg = ferr ? ferr.localizedDescription.UTF8String : "";
+            if (!strstr(msg, "XPC_ERROR_CONNECTION_INTERRUPTED")) break;
+            usleep(250000);
+        }
+    }
+    if (!bfn) {
+        vu.error = ferr ? ferr.localizedDescription.UTF8String : ("compileToBinary failed for " + vu.name);
+        out_err = vu.error;
+        return;
+    }
+    vu.bin_fn = bfn;
+}
+
+static void bs_compile_unit_psos(
+    id<MTLDevice> dev,
+    BsCompileUnit &unit,
+    const std::vector<BsVisibleFnUnit> &vis_fns,
+    std::vector<BsKernel *> &unit_kernels,
+    id<MTLBinaryArchive> archive,
+    bool archiveExisted,
+    bool bypass_cache,
+    bool &hit_all,
+    bool &archiveDirty,
+    std::string &out_err
+) {
+    NSString *unitNs = [NSString stringWithUTF8String:unit.msl_source.c_str()];
+    if (!unitNs) {
+        unit.attempted = true;
+        unit.error = "UTF-8 conversion failed for MSL unit";
+        out_err = unit.error;
+        hit_all = false;
+        return;
+    }
+
+    MTLCompileOptions *opts = [MTLCompileOptions new];
+    opts.languageVersion = MTLLanguageVersion3_2;
+
+    NSError *lerr = nil;
+    id<MTLLibrary> klib = nil;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        lerr = nil;
+        klib = [dev newLibraryWithSource:unitNs options:opts error:&lerr];
+        if (klib) break;
+        const char *msg = lerr ? lerr.localizedDescription.UTF8String : "";
+        if (!strstr(msg, "XPC_ERROR_CONNECTION_INTERRUPTED")) break;
+        usleep(250000);
+    }
+    if (!klib) {
+        unit.attempted = true;
+        unit.error = lerr ? lerr.localizedDescription.UTF8String : "newLibraryWithSource failed";
+        out_err = unit.error;
+        hit_all = false;
+        return;
+    }
+    unit.library = klib;
+    unit.attempted = true;
+
+    for (BsKernel *k : unit_kernels) {
+        NSString *fnName = [NSString stringWithUTF8String:k->msl_name.c_str()];
+        id<MTLFunction> fn = [klib newFunctionWithName:fnName];
+        if (!fn) {
+            hit_all = false;
+            k->compile_ok = 0;
+            out_err = "newFunctionWithName returned nil for " + k->msl_name;
+            continue;
+        }
+
+        MTLLinkedFunctions *linked = nil;
+        if (!k->reach_vis_fns.empty()) {
+            NSMutableArray<id<MTLFunction>> *binArr = [NSMutableArray arrayWithCapacity:k->reach_vis_fns.size()];
+            bool missing = false;
+            for (uint32_t fi : k->reach_vis_fns) {
+                if (fi >= vis_fns.size() || !vis_fns[fi].bin_fn) {
+                    missing = true;
+                    out_err = (fi < vis_fns.size() && !vis_fns[fi].error.empty())
+                        ? vis_fns[fi].error
+                        : ("missing visible binary function idx " + std::to_string(fi));
+                    break;
+                }
+                [binArr addObject:vis_fns[fi].bin_fn];
+            }
+            if (missing) {
+                hit_all = false;
+                k->compile_ok = 0;
+                continue;
+            }
+            linked = [MTLLinkedFunctions new];
+            linked.binaryFunctions = binArr;
+        }
+
+        MTLComputePipelineDescriptor *pdesc = [MTLComputePipelineDescriptor new];
+        pdesc.computeFunction = fn;
+        pdesc.threadGroupSizeIsMultipleOfThreadExecutionWidth = NO;
+        if (linked) pdesc.linkedFunctions = linked;
+        if (archive) pdesc.binaryArchives = @[archive];
+
+        NSError *perr = nil;
+        id<MTLComputePipelineState> pso = nil;
+        if (archive && archiveExisted && !bypass_cache) {
+            pso = [dev newComputePipelineStateWithDescriptor:pdesc
+                                                     options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                  reflection:nil
+                                                       error:&perr];
+            if (!pso) hit_all = false;
+        }
+        if (!pso) {
+            hit_all = false;
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                perr = nil;
+                pso = [dev newComputePipelineStateWithDescriptor:pdesc
+                                                         options:MTLPipelineOptionNone
+                                                      reflection:nil
+                                                           error:&perr];
+                if (pso) break;
+                const char *msg = perr ? perr.localizedDescription.UTF8String : "";
+                if (!strstr(msg, "XPC_ERROR_CONNECTION_INTERRUPTED")) break;
+                usleep(250000);
+            }
+            if (pso && archive) {
+                @synchronized(archive) {
+                    if ([archive addComputePipelineFunctionsWithDescriptor:pdesc error:nil]) {
+                        archiveDirty = true;
+                    }
+                }
+            }
+        }
+        if (!pso) {
+            k->compile_ok = 0;
+            out_err = perr ? perr.localizedDescription.UTF8String : ("PSO creation failed for " + k->msl_name);
+            continue;
+        }
+        k->pso = pso;
+        if (!vis_fns.empty()) {
+            MTLVisibleFunctionTableDescriptor *vdesc = [MTLVisibleFunctionTableDescriptor new];
+            vdesc.functionCount = vis_fns.size();
+            id<MTLVisibleFunctionTable> vft = [pso newVisibleFunctionTableWithDescriptor:vdesc];
+            if (vft) {
+                for (uint32_t fi : k->reach_vis_fns) {
+                    id<MTLFunctionHandle> fh = [pso functionHandleWithFunction:vis_fns[fi].bin_fn];
+                    if (fh) {
+                        [vft setFunction:fh atIndex:fi];
+                    }
+                }
+            }
+            k->vft = vft;
+        }
+        k->max_threads_per_block = (uint32_t)std::min<NSUInteger>(
+            pso.maxTotalThreadsPerThreadgroup,
+            k->max_threads_per_block ? k->max_threads_per_block : 1024);
+        k->compile_ok = 1;
+    }
+}
+
+static bool bs_ensure_kernel_pso_locked(BsMetalContext *ctx, BsKernel &k) {
+    if (k.pso) return true;
+    auto mit = ctx->modules.find(k.module_id);
+    if (mit == ctx->modules.end()) return false;
+    BsModule &mod = mit->second;
+    if (k.unit_idx >= mod.units.size()) return false;
+
+    NSString *binPath = [NSString stringWithUTF8String:mod.bin_archive_path.c_str()];
+    NSURL *binURL = [NSURL fileURLWithPath:binPath];
+    BOOL archExisted = [[NSFileManager defaultManager] fileExistsAtPath:binPath];
+    MTLBinaryArchiveDescriptor *desc = [MTLBinaryArchiveDescriptor new];
+    desc.url = archExisted ? binURL : nil;
+    NSError *err = nil;
+    id<MTLBinaryArchive> archive = [ctx->device newBinaryArchiveWithDescriptor:desc error:&err];
+    if (!archive && archExisted) {
+        desc.url = nil;
+        archive = [ctx->device newBinaryArchiveWithDescriptor:desc error:&err];
+        archExisted = NO;
+    }
+
+    std::vector<BsKernel *> unit_kerns;
+    for (uint64_t kh : mod.kernel_handles) {
+        auto kit = ctx->kernels.find(kh);
+        if (kit != ctx->kernels.end() && kit->second.unit_idx == k.unit_idx) {
+            unit_kerns.push_back(&kit->second);
+        }
+    }
+    if (unit_kerns.empty()) unit_kerns.push_back(&k);
+
+    bool hit = (archExisted != NO);
+    bool dirty = false;
+    std::string cerr;
+
+    std::set<uint32_t> need_vis;
+    for (BsKernel *uk : unit_kerns) {
+        for (uint32_t fi : uk->reach_vis_fns) need_vis.insert(fi);
+    }
+    for (uint32_t fi : need_vis) {
+        if (fi < mod.vis_fns.size() && !mod.vis_fns[fi].bin_fn) {
+            bs_compile_vis_fn_unit(ctx->device, mod.vis_fns[fi], archive, archExisted != NO, false, hit, dirty, cerr);
+        }
+    }
+
+    bs_compile_unit_psos(ctx->device, mod.units[k.unit_idx], mod.vis_fns, unit_kerns, archive, archExisted != NO, false, hit, dirty, cerr);
+    if (archive && dirty) {
+        [archive serializeToURL:binURL error:nil];
+    }
+    if (!mod.library && mod.units[k.unit_idx].library) {
+        mod.library = mod.units[k.unit_idx].library;
+    }
+    return k.pso != nil;
+}
+
+static int bs_compile_module_metal(
+    BsMetalContext *ctx,
+    const char     *ptx_src,
+    size_t          ptx_len,
+    uint64_t        module_id,
+    bool            bypass_cache,
+    bool            eager_pso,
+    BsModule       *out_mod,
+    std::vector<BsKernel> *out_kernels,
+    std::string    *out_diag,
+    double         *out_ptx2msl_ms,
+    double         *out_mtl_ms,
+    bool           *out_cache_hit,
+    uint32_t       *out_spilled_kernels
+) {
+    if (out_spilled_kernels) *out_spilled_kernels = 0;
+
+    double t0 = bs_now_ms();
+    PtxModuleResult *ptx_res = ptx2msl_compile_module(ptx_src);
+    double t1 = bs_now_ms();
+    if (out_ptx2msl_ms) *out_ptx2msl_ms = t1 - t0;
+
+    if (!ptx_res || (!ptx_res->msl_source && !ptx_res->ok)) {
+        if (out_diag) {
+            *out_diag = (ptx_res && ptx_res->error_message)
+                ? std::string(ptx_res->error_message)
+                : "ptx2msl_compile_module failed";
+        }
+        if (ptx_res) ptx2msl_free_result(ptx_res);
+        return BS_ERR_UNSUPPORTED_PTX;
+    }
+    if (!ptx_res->ok && ptx_res->error_message && out_diag) {
+        *out_diag = std::string(ptx_res->error_message);
+    }
+
+    NSString *cacheDir = bs_cache_dir();
+    [[NSFileManager defaultManager] createDirectoryAtPath:cacheDir
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+
+    std::string hash = bs_sha256_hex((const uint8_t *)ptx_src, ptx_len, ctx->device.name.UTF8String, "bs-ptx2msl-v7");
+    NSString *mslCachePath = [cacheDir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"%s.msl", hash.c_str()]];
+    NSString *binArchivePath = [cacheDir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"%s.binarchive", hash.c_str()]];
+    NSURL *binArchiveURL = [NSURL fileURLWithPath:binArchivePath];
+
+    // Write MSL diagnostic cache file when small/normal (< 20 MB) or missing
+    if (ptx_res->msl_source && ![[NSFileManager defaultManager] fileExistsAtPath:mslCachePath]) {
+        NSString *mslStr = [NSString stringWithUTF8String:ptx_res->msl_source];
+        if (mslStr) {
+            [mslStr writeToFile:mslCachePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+    }
+
+    id<MTLBuffer> constBuf = nil;
+    uint64_t constSize = ptx_res->module_data_bytes;
+    if (constSize > 0) {
+        uint64_t allocSz = bs_align_up_64(constSize, 16);
+        constBuf = [ctx->device newBufferWithLength:(NSUInteger)allocSz options:MTLResourceStorageModeShared];
+        if (constBuf && ptx_res->module_data_init) {
+            memcpy(constBuf.contents, ptx_res->module_data_init, (size_t)constSize);
+        }
+    }
+
+    std::unordered_map<std::string, BsSymbol> syms;
+    for (uint32_t i = 0; i < ptx_res->symbol_count; ++i) {
+        const PtxSymbolInfo &si = ptx_res->symbols[i];
+        if (!si.name) continue;
+        BsSymbol bs;
+        bs.name = si.name;
+        bs.offset = si.offset;
+        bs.size_bytes = si.size_bytes;
+        bs.space = si.space;
+        syms[bs.name] = bs;
+    }
+
+    out_kernels->clear();
+    std::vector<uint64_t> handles;
+    std::vector<BsKernel> staged(ptx_res->kernel_count);
+    uint32_t spilled_cnt = 0;
+    for (uint32_t i = 0; i < ptx_res->kernel_count; ++i) {
+        const PtxKernelInfo &ki = ptx_res->kernels[i];
+        BsKernel &k = staged[i];
+        k.handle = ctx->next_kernel_handle++;
+        k.module_id = module_id;
+        k.unit_idx = 0;
+        k.name = ki.name ? ki.name : "";
+        k.msl_name = ki.msl_name ? ki.msl_name : "";
+        k.param_total_bytes = ki.param_total_bytes;
+        k.static_shared_bytes = ki.static_shared_bytes;
+        k.spilled_shared_bytes = ki.spilled_shared_bytes;
+        k.local_bytes = ki.local_bytes;
+        k.max_threads_per_block = ki.max_threads_per_block;
+        k.uses_dyn_shared = ki.uses_dyn_shared;
+        k.uses_surfaces = ki.uses_surfaces;
+        k.uses_locks = ki.uses_locks;
+        k.compile_ok = ki.compile_ok;
+        if (k.spilled_shared_bytes > 0) spilled_cnt++;
+        handles.push_back(k.handle);
+    }
+    if (out_spilled_kernels) *out_spilled_kernels = spilled_cnt;
+
+    // Extract visible helper units + pruned kernel compilation units
+    std::vector<BsVisibleFnUnit> vis_fns;
+    std::unordered_map<std::string, uint32_t> vis_fn_index;
+    std::vector<BsCompileUnit> units;
+    std::vector<std::vector<uint32_t>> unit_kernel_indices;
+    if (ptx_res->msl_source) {
+        std::string msl_full(ptx_res->msl_source);
+        ParsedMslModule pm;
+        bs_parse_msl_module(msl_full, pm);
+
+        for (uint32_t fi = 0; fi < (uint32_t)pm.vis_fn_order.size(); ++fi) {
+            const std::string &fn = pm.vis_fn_order[fi];
+            vis_fn_index[fn] = fi;
+            BsVisibleFnUnit vu;
+            vu.name = fn;
+            vu.msl_source = pm.preamble_core + "\n" + pm.vis_fn_defs[fn];
+            vu.attempted = false;
+            vis_fns.push_back(std::move(vu));
+        }
+
+        std::unordered_map<std::string, uint32_t> group_map;
+        uint32_t tiny_count = 0;
+        uint32_t single_idx = 0;
+
+        for (uint32_t i = 0; i < ptx_res->kernel_count; ++i) {
+            if (!ptx_res->kernels[i].compile_ok) {
+                if (out_diag && ptx_res->kernels[i].error_message) {
+                    *out_diag = ptx_res->kernels[i].error_message;
+                }
+                continue;
+            }
+            const std::string &kn = staged[i].msl_name;
+            auto kbit = pm.kernel_bodies.find(kn);
+            if (kbit == pm.kernel_bodies.end()) {
+                staged[i].compile_ok = 0;
+                if (out_diag) *out_diag = "missing MSL body for " + kn;
+                continue;
+            }
+            std::set<std::string> reach;
+            bs_compute_transitive_fns(pm, kbit->second, reach);
+            for (const auto &rfn : reach) {
+                auto vit = vis_fn_index.find(rfn);
+                if (vit != vis_fn_index.end()) {
+                    staged[i].reach_vis_fns.push_back(vit->second);
+                }
+            }
+            std::sort(staged[i].reach_vis_fns.begin(), staged[i].reach_vis_fns.end());
+
+            // Pack only tiny helper-free kernels (<4 KB, up to 4 per library) so large kernels
+            // always compile in isolated single-kernel libraries without tripping XPC limits.
+            std::string gkey;
+            if (reach.empty() && kbit->second.size() < 4096) {
+                gkey = "T:" + std::to_string(tiny_count / 4u);
+                tiny_count++;
+            } else {
+                gkey = "S:" + std::to_string(single_idx++);
+            }
+
+            auto git = group_map.find(gkey);
+            uint32_t uidx;
+            if (git == group_map.end()) {
+                uidx = (uint32_t)units.size();
+                group_map[gkey] = uidx;
+                BsCompileUnit u;
+                u.attempted = false;
+                units.push_back(std::move(u));
+                unit_kernel_indices.emplace_back();
+            } else {
+                uidx = git->second;
+            }
+            staged[i].unit_idx = uidx;
+            unit_kernel_indices[uidx].push_back(i);
+        }
+
+        // Materialize clean kernel-only MSL per unit (_fn_* bodies are compiled as [[visible]] binaries)
+        for (size_t u = 0; u < units.size(); ++u) {
+            std::vector<std::string> knames;
+            for (uint32_t ki : unit_kernel_indices[u]) {
+                knames.push_back(staged[ki].msl_name);
+            }
+            units[u].msl_source = bs_build_unit_msl(pm, knames);
+        }
+    }
+
+    double t2 = bs_now_ms();
+    BOOL archiveExisted = !bypass_cache && [[NSFileManager defaultManager] fileExistsAtPath:binArchivePath];
+    id<MTLLibrary> firstLib = nil;
+    bool hit = (archiveExisted != NO);
+    bool archiveDirty = false;
+    id<MTLBinaryArchive> archive = nil;
+
+    bool should_compile_now = eager_pso || (archiveExisted != NO) || (ptx_len < 262144);
+    const char *env_eager = getenv("BAMBUSCAN_EAGER_PSO");
+    if (env_eager && atoi(env_eager) != 0) should_compile_now = true;
+
+    if (should_compile_now && (!vis_fns.empty() || !units.empty())) {
+        NSError *err = nil;
+        MTLBinaryArchiveDescriptor *archDesc = [MTLBinaryArchiveDescriptor new];
+        archDesc.url = archiveExisted ? binArchiveURL : nil;
+        archive = [ctx->device newBinaryArchiveWithDescriptor:archDesc error:&err];
+        if (!archive && archiveExisted) {
+            archDesc.url = nil;
+            archive = [ctx->device newBinaryArchiveWithDescriptor:archDesc error:&err];
+            archiveExisted = NO;
+        }
+        hit = (archiveExisted != NO);
+
+        // Step A: Compile all [[visible]] PTX .func binary functions
+        if (!vis_fns.empty()) {
+            size_t vcount = vis_fns.size();
+            std::vector<uint8_t> v_hit(vcount, 1);
+            std::vector<uint8_t> v_dirty(vcount, 0);
+            std::vector<std::string> v_err(vcount);
+            size_t max_v_bytes = 0;
+            for (const auto &v : vis_fns) {
+                if (v.msl_source.size() > max_v_bytes) max_v_bytes = v.msl_source.size();
+            }
+            long vpar = (max_v_bytes > 2ull * 1024ull * 1024ull) ? 1 : 2;
+            dispatch_semaphore_t vsem = dispatch_semaphore_create(vpar);
+            dispatch_queue_t vq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+            auto *p_vfns = &vis_fns;
+            auto *p_vhit = &v_hit;
+            auto *p_vdirty = &v_dirty;
+            auto *p_verr = &v_err;
+            dispatch_apply(vcount, vq, ^(size_t vi) {
+                @autoreleasepool {
+                    dispatch_semaphore_wait(vsem, DISPATCH_TIME_FOREVER);
+                    bool vh = (archiveExisted != NO);
+                    bool vd = false;
+                    std::string ve;
+                    bs_compile_vis_fn_unit(ctx->device, (*p_vfns)[vi], archive, archiveExisted != NO, bypass_cache, vh, vd, ve);
+                    (*p_vhit)[vi] = vh ? 1 : 0;
+                    (*p_vdirty)[vi] = vd ? 1 : 0;
+                    (*p_verr)[vi] = std::move(ve);
+                    dispatch_semaphore_signal(vsem);
+                }
+            });
+            for (size_t vi = 0; vi < vcount; ++vi) {
+                if (!v_hit[vi]) hit = false;
+                if (v_dirty[vi]) archiveDirty = true;
+                if (!v_err[vi].empty() && out_diag) *out_diag = v_err[vi];
+            }
+        }
+
+        // Step B: Compile kernel compilation units linked against required visible binary functions
+        size_t ucount = units.size();
+        std::vector<uint8_t> u_hit(ucount, 1);
+        std::vector<uint8_t> u_dirty(ucount, 0);
+        std::vector<std::string> u_err(ucount);
+
+        auto *p_units = &units;
+        auto *p_vfns = &vis_fns;
+        auto *p_uk = &unit_kernel_indices;
+        auto *p_staged = &staged;
+        auto *p_uhit = &u_hit;
+        auto *p_udirty = &u_dirty;
+        auto *p_uerr = &u_err;
+
+        size_t max_u_bytes = 0;
+        for (const auto &u : units) {
+            if (u.msl_source.size() > max_u_bytes) max_u_bytes = u.msl_source.size();
+        }
+        long par = (max_u_bytes > 2ull * 1024ull * 1024ull) ? 1 : 4;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(par);
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_apply(ucount, q, ^(size_t u) {
+            @autoreleasepool {
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                std::vector<BsKernel *> ptrs;
+                ptrs.reserve((*p_uk)[u].size());
+                for (uint32_t ki : (*p_uk)[u]) {
+                    ptrs.push_back(&(*p_staged)[ki]);
+                }
+                bool uh = (archiveExisted != NO);
+                bool ud = false;
+                std::string ue;
+                bs_compile_unit_psos(ctx->device, (*p_units)[u], *p_vfns, ptrs, archive, archiveExisted != NO, bypass_cache, uh, ud, ue);
+                (*p_uhit)[u] = uh ? 1 : 0;
+                (*p_udirty)[u] = ud ? 1 : 0;
+                (*p_uerr)[u] = std::move(ue);
+                dispatch_semaphore_signal(sem);
+            }
+        });
+
+        for (size_t u = 0; u < ucount; ++u) {
+            if (!u_hit[u]) hit = false;
+            if (u_dirty[u]) archiveDirty = true;
+            if (!firstLib && units[u].library) firstLib = units[u].library;
+            if (!u_err[u].empty() && out_diag) *out_diag = u_err[u];
+        }
+
+        if (archive && archiveDirty) {
+            [archive serializeToURL:binArchiveURL error:nil];
+        }
+    } else if (!vis_fns.empty() || !units.empty()) {
+        hit = false;
+    }
+
+    double t3 = bs_now_ms();
+    if (out_mtl_ms) *out_mtl_ms = t3 - t2;
+    if (out_cache_hit) *out_cache_hit = hit;
+
+    *out_kernels = std::move(staged);
+    out_mod->module_id = module_id;
+    out_mod->library = firstLib;
+    out_mod->const_buf = constBuf;
+    out_mod->const_gpu_va = constBuf ? constBuf.gpuAddress : 0;
+    out_mod->const_size_bytes = constBuf ? constBuf.length : 0;
+    out_mod->bin_archive_path = binArchivePath.UTF8String;
+    out_mod->vis_fns = std::move(vis_fns);
+    out_mod->vis_fn_index = std::move(vis_fn_index);
+    out_mod->units = std::move(units);
+    out_mod->symbols = std::move(syms);
+    out_mod->kernel_handles = std::move(handles);
+
+    ptx2msl_free_result(ptx_res);
+    return BS_OK;
+}
+
+static void bs_make_resp_hdr(const BsMsgHeader *req, BsMsgHeader *out, uint32_t status, uint32_t payload_sz) {
+    memset(out, 0, sizeof(*out));
+    out->magic = BAMBUSCAN_PROTOCOL_MAGIC;
+    out->version = BAMBUSCAN_PROTOCOL_VERSION;
+    out->cmd = req ? req->cmd : 0;
+    out->status = status;
+    out->request_id = req ? req->request_id : 0;
+    out->payload_size = payload_sz;
+    out->flags = 0;
+}
+
+static void bs_flush_stream_locked(BsMetalContext *ctx, uint64_t stream_id) {
+    auto it = ctx->streams.find(stream_id);
+    if (it != ctx->streams.end() && it->second.last_cmd_buf) {
+        [it->second.last_cmd_buf waitUntilCompleted];
+        it->second.last_cmd_buf = nil;
+    }
+}
+
+extern "C" int bs_metal_handle_request(
+    BsMetalContext    *ctx,
+    const BsMsgHeader *hdr,
+    const uint8_t     *payload,
+    uint32_t           payload_len,
+    BsMsgHeader       *out_hdr,
+    uint8_t          **out_payload,
+    int               *out_fd
+) {
+    if (!ctx || !hdr || !out_hdr || !out_payload || !out_fd) return -1;
+    *out_payload = nullptr;
+    *out_fd = -1;
+
+    @autoreleasepool {
+        pthread_mutex_lock(&ctx->lock);
+        uint32_t cmd = hdr->cmd;
+
+        if (cmd == BS_CMD_PING) {
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_INIT) {
+            BsInitResp *resp = (BsInitResp *)calloc(1, sizeof(BsInitResp));
+            uint64_t totalMem = (uint64_t)ctx->device.recommendedMaxWorkingSetSize;
+            uint64_t usedMem = (uint64_t)ctx->device.currentAllocatedSize;
+            resp->total_unified_mem_bytes = totalMem;
+            resp->free_unified_mem_bytes = (totalMem > usedMem) ? (totalMem - usedMem) : 0;
+            resp->max_threadgroup_mem_bytes = (uint32_t)ctx->device.maxThreadgroupMemoryLength;
+            resp->max_threads_per_threadgroup = (uint32_t)ctx->device.maxThreadsPerThreadgroup.width;
+            resp->simd_width = 32;
+            resp->supports_metal3 = [ctx->device supportsFamily:MTLGPUFamilyMetal3] ? 1 : 0;
+            snprintf(resp->device_name, sizeof(resp->device_name), "%s", ctx->device.name.UTF8String);
+            *out_payload = (uint8_t *)resp;
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, sizeof(BsInitResp));
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_SHM_ALLOC) {
+            if (payload_len < sizeof(BsShmAllocReq)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            const BsShmAllocReq *req = (const BsShmAllocReq *)payload;
+            BsSlab slab;
+            int send_fd = -1;
+            if (!bs_create_shm_slab(ctx, req->size_bytes, &slab, &send_fd)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_OUT_OF_MEMORY, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            ctx->slabs[slab.slab_id] = slab;
+            BsShmAllocResp *resp = (BsShmAllocResp *)calloc(1, sizeof(BsShmAllocResp));
+            resp->slab_id = slab.slab_id;
+            resp->gpu_va = slab.gpu_va;
+            resp->size_bytes = slab.size_bytes;
+            *out_payload = (uint8_t *)resp;
+            *out_fd = send_fd;
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, sizeof(BsShmAllocResp));
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_SHM_FREE) {
+            if (payload_len < sizeof(BsShmFreeReq)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            const BsShmFreeReq *req = (const BsShmFreeReq *)payload;
+            auto it = ctx->slabs.find(req->slab_id);
+            if (it == ctx->slabs.end()) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_NOT_FOUND, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            for (auto &skv : ctx->streams) {
+                if (skv.second.last_cmd_buf) {
+                    [skv.second.last_cmd_buf waitUntilCompleted];
+                    skv.second.last_cmd_buf = nil;
+                }
+            }
+            bs_free_slab(it->second);
+            ctx->slabs.erase(it);
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_REGISTER_MODULE) {
+            if (payload_len < sizeof(BsRegisterModuleReq)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            const BsRegisterModuleReq *req = (const BsRegisterModuleReq *)payload;
+            size_t off = sizeof(BsRegisterModuleReq);
+            uint32_t best_arch = 0;
+            const char *best_ptx = nullptr;
+            uint32_t best_ptx_len = 0;
+            for (uint32_t i = 0; i < req->ptx_count; ++i) {
+                if (off + 8 > payload_len) break;
+                uint32_t sm_arch = 0, ptx_len = 0;
+                memcpy(&sm_arch, payload + off, 4);
+                memcpy(&ptx_len, payload + off + 4, 4);
+                off += 8;
+                if (off + ptx_len > payload_len) break;
+                if (!best_ptx || sm_arch >= best_arch) {
+                    best_arch = sm_arch;
+                    best_ptx = (const char *)(payload + off);
+                    best_ptx_len = ptx_len;
+                }
+                off += (size_t)bs_align_up_64(ptx_len, 8);
+            }
+            if (!best_ptx || best_ptx_len == 0) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            std::string ptx_copy(best_ptx, best_ptx_len);
+            while (!ptx_copy.empty() && ptx_copy.back() == '\0') ptx_copy.pop_back();
+
+            BsModule mod;
+            std::vector<BsKernel> kerns;
+            std::string diag;
+            int rc = bs_compile_module_metal(
+                ctx, ptx_copy.c_str(), ptx_copy.size(), req->module_id, false, false,
+                &mod, &kerns, &diag, nullptr, nullptr, nullptr, nullptr);
+            if (rc != BS_OK) {
+                uint32_t dlen = (uint32_t)(diag.size() + 1);
+                uint8_t *rbuf = (uint8_t *)calloc(1, sizeof(BsRegisterModuleResp) + dlen);
+                BsRegisterModuleResp *r = (BsRegisterModuleResp *)rbuf;
+                r->compiled_ok = 0;
+                memcpy(rbuf + sizeof(BsRegisterModuleResp), diag.c_str(), dlen);
+                *out_payload = rbuf;
+                bs_make_resp_hdr(hdr, out_hdr, (uint32_t)rc, (uint32_t)(sizeof(BsRegisterModuleResp) + dlen));
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+
+            ctx->modules[mod.module_id] = std::move(mod);
+            size_t total_resp_sz = sizeof(BsRegisterModuleResp);
+            for (const auto &k : kerns) {
+                ctx->kernels[k.handle] = k;
+                total_resp_sz += sizeof(BsKernelInfo) + bs_align_up_64(k.name.size() + 1, 8);
+            }
+            uint8_t *rbuf = (uint8_t *)calloc(1, total_resp_sz);
+            BsRegisterModuleResp *r = (BsRegisterModuleResp *)rbuf;
+            r->const_gpu_va = ctx->modules[req->module_id].const_gpu_va;
+            r->const_size_bytes = ctx->modules[req->module_id].const_size_bytes;
+            r->kernel_count = (uint32_t)kerns.size();
+            r->compiled_ok = 1;
+            size_t wo = sizeof(BsRegisterModuleResp);
+            for (const auto &k : kerns) {
+                BsKernelInfo *ki = (BsKernelInfo *)(rbuf + wo);
+                ki->kernel_handle = k.handle;
+                ki->param_total_bytes = k.param_total_bytes;
+                ki->static_shared_bytes = k.static_shared_bytes;
+                ki->max_threads_per_block = k.max_threads_per_block;
+                ki->num_regs = 32;
+                ki->name_len = (uint32_t)(k.name.size() + 1);
+                ki->compile_ok = k.compile_ok;
+                memcpy(rbuf + wo + sizeof(BsKernelInfo), k.name.c_str(), k.name.size() + 1);
+                wo += sizeof(BsKernelInfo) + bs_align_up_64(ki->name_len, 8);
+            }
+            *out_payload = rbuf;
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, (uint32_t)total_resp_sz);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_UNREGISTER_MODULE) {
+            if (payload_len < 8) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            uint64_t mod_id = 0;
+            memcpy(&mod_id, payload, 8);
+            auto it = ctx->modules.find(mod_id);
+            if (it != ctx->modules.end()) {
+                for (uint64_t kh : it->second.kernel_handles) {
+                    ctx->kernels.erase(kh);
+                }
+                ctx->modules.erase(it);
+            }
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_MEMCPY_TO_SYMBOL) {
+            if (payload_len < sizeof(BsMemcpyToSymbolReq)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            const BsMemcpyToSymbolReq *req = (const BsMemcpyToSymbolReq *)payload;
+            auto mit = ctx->modules.find(req->module_id);
+            if (mit == ctx->modules.end()) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_NOT_FOUND, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            size_t name_off = sizeof(BsMemcpyToSymbolReq);
+            size_t data_off = name_off + (size_t)bs_align_up_64(req->name_len, 8);
+            if (data_off + req->size_bytes > payload_len) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            std::string sym((const char *)(payload + name_off), strnlen((const char *)(payload + name_off), req->name_len));
+            auto sit = mit->second.symbols.find(sym);
+            if (sit == mit->second.symbols.end() || !mit->second.const_buf) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_NOT_FOUND, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            if (req->offset + req->size_bytes > sit->second.size_bytes) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            uint8_t *dst = (uint8_t *)mit->second.const_buf.contents + sit->second.offset + req->offset;
+            memcpy(dst, payload + data_off, (size_t)req->size_bytes);
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_STREAM_CREATE) {
+            BsStream st;
+            st.stream_id = ctx->next_stream_id++;
+            st.queue = [ctx->device newCommandQueue];
+            st.last_cmd_buf = nil;
+            ctx->streams[st.stream_id] = st;
+            BsStreamCreateResp *resp = (BsStreamCreateResp *)calloc(1, sizeof(BsStreamCreateResp));
+            resp->stream_id = st.stream_id;
+            *out_payload = (uint8_t *)resp;
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, sizeof(BsStreamCreateResp));
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_STREAM_DESTROY) {
+            if (payload_len < sizeof(BsStreamOpReq)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            const BsStreamOpReq *req = (const BsStreamOpReq *)payload;
+            if (req->stream_id != 0) {
+                bs_flush_stream_locked(ctx, req->stream_id);
+                ctx->streams.erase(req->stream_id);
+            }
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_STREAM_SYNC) {
+            if (payload_len < sizeof(BsStreamOpReq)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            const BsStreamOpReq *req = (const BsStreamOpReq *)payload;
+            id<MTLCommandBuffer> waitBuf = nil;
+            auto it = ctx->streams.find(req->stream_id);
+            if (it != ctx->streams.end()) {
+                waitBuf = it->second.last_cmd_buf;
+                it->second.last_cmd_buf = nil;
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            if (waitBuf) [waitBuf waitUntilCompleted];
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_DEVICE_SYNC) {
+            std::vector<id<MTLCommandBuffer>> waitBufs;
+            for (auto &kv : ctx->streams) {
+                if (kv.second.last_cmd_buf) {
+                    waitBufs.push_back(kv.second.last_cmd_buf);
+                    kv.second.last_cmd_buf = nil;
+                }
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            for (id<MTLCommandBuffer> b : waitBufs) {
+                [b waitUntilCompleted];
+            }
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_EVENT_CREATE) {
+            BsEvent ev;
+            ev.event_id = ctx->next_event_id++;
+            ev.flags = (payload_len >= sizeof(BsEventCreateReq)) ? ((const BsEventCreateReq *)payload)->flags : 0;
+            ev.recorded_cmd_buf = nil;
+            ev.recorded_seq = 0;
+            ev.fallback_wall_ms = bs_now_ms();
+            ev.recorded = false;
+            ctx->events[ev.event_id] = ev;
+            BsEventCreateResp *resp = (BsEventCreateResp *)calloc(1, sizeof(BsEventCreateResp));
+            resp->event_id = ev.event_id;
+            *out_payload = (uint8_t *)resp;
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, sizeof(BsEventCreateResp));
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_EVENT_DESTROY) {
+            if (payload_len >= sizeof(BsEventOpReq)) {
+                ctx->events.erase(((const BsEventOpReq *)payload)->event_id);
+            }
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_EVENT_RECORD) {
+            if (payload_len < sizeof(BsEventRecordReq)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            const BsEventRecordReq *req = (const BsEventRecordReq *)payload;
+            auto eit = ctx->events.find(req->event_id);
+            if (eit == ctx->events.end()) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_NOT_FOUND, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            auto sit = ctx->streams.find(req->stream_id);
+            if (sit == ctx->streams.end()) sit = ctx->streams.find(0);
+            id<MTLCommandBuffer> cb = sit->second.last_cmd_buf;
+            if (!cb) {
+                cb = [sit->second.queue commandBuffer];
+                uint64_t seq = ctx->next_shared_event_val++;
+                [cb encodeSignalEvent:ctx->shared_event value:seq];
+                [cb commit];
+                sit->second.last_cmd_buf = cb;
+                eit->second.recorded_seq = seq;
+            } else {
+                uint64_t seq = ctx->next_shared_event_val++;
+                id<MTLCommandBuffer> marker = [sit->second.queue commandBuffer];
+                [marker encodeSignalEvent:ctx->shared_event value:seq];
+                [marker commit];
+                sit->second.last_cmd_buf = marker;
+                eit->second.recorded_seq = seq;
+                eit->second.recorded_cmd_buf = cb;
+                cb = nil;
+            }
+            if (cb) eit->second.recorded_cmd_buf = cb;
+            eit->second.fallback_wall_ms = bs_now_ms();
+            eit->second.recorded = true;
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_EVENT_SYNC) {
+            if (payload_len < sizeof(BsEventOpReq)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            auto eit = ctx->events.find(((const BsEventOpReq *)payload)->event_id);
+            id<MTLCommandBuffer> cb = (eit != ctx->events.end()) ? eit->second.recorded_cmd_buf : nil;
+            pthread_mutex_unlock(&ctx->lock);
+            if (cb) [cb waitUntilCompleted];
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_EVENT_QUERY) {
+            if (payload_len < sizeof(BsEventOpReq)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            auto eit = ctx->events.find(((const BsEventOpReq *)payload)->event_id);
+            uint32_t st = BS_OK;
+            if (eit != ctx->events.end() && eit->second.recorded_cmd_buf) {
+                MTLCommandBufferStatus s = eit->second.recorded_cmd_buf.status;
+                if (s != MTLCommandBufferStatusCompleted && s != MTLCommandBufferStatusError) {
+                    st = BS_ERR_NOT_FOUND;
+                }
+            }
+            bs_make_resp_hdr(hdr, out_hdr, st, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_EVENT_ELAPSED) {
+            if (payload_len < sizeof(BsEventElapsedReq)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            const BsEventElapsedReq *req = (const BsEventElapsedReq *)payload;
+            auto it1 = ctx->events.find(req->start_event_id);
+            auto it2 = ctx->events.find(req->end_event_id);
+            if (it1 == ctx->events.end() || it2 == ctx->events.end()) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_NOT_FOUND, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            id<MTLCommandBuffer> b1 = it1->second.recorded_cmd_buf;
+            id<MTLCommandBuffer> b2 = it2->second.recorded_cmd_buf;
+            double w1 = it1->second.fallback_wall_ms;
+            double w2 = it2->second.fallback_wall_ms;
+            pthread_mutex_unlock(&ctx->lock);
+            if (b1) [b1 waitUntilCompleted];
+            if (b2) [b2 waitUntilCompleted];
+            float ms = 0.0f;
+            if (b1 && b2 && b2.GPUEndTime > 0.0 && b1.GPUEndTime > 0.0 && b2 != b1) {
+                ms = (float)((b2.GPUEndTime - b1.GPUEndTime) * 1000.0);
+            } else if (b2 && b2.GPUEndTime > b2.GPUStartTime) {
+                ms = (float)((b2.GPUEndTime - b2.GPUStartTime) * 1000.0);
+            } else {
+                ms = (float)(w2 - w1);
+            }
+            if (ms < 0.0f) ms = 0.0f;
+            BsEventElapsedResp *resp = (BsEventElapsedResp *)calloc(1, sizeof(BsEventElapsedResp));
+            resp->elapsed_ms = ms;
+            *out_payload = (uint8_t *)resp;
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, sizeof(BsEventElapsedResp));
+            return 0;
+        }
+
+        if (cmd == BS_CMD_STREAM_WAIT_EVENT) {
+            if (payload_len < sizeof(BsStreamWaitEventReq)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            const BsStreamWaitEventReq *req = (const BsStreamWaitEventReq *)payload;
+            auto sit = ctx->streams.find(req->stream_id);
+            if (sit == ctx->streams.end()) sit = ctx->streams.find(0);
+            auto eit = ctx->events.find(req->event_id);
+            if (eit != ctx->events.end() && eit->second.recorded_seq > 0) {
+                id<MTLCommandBuffer> cb = [sit->second.queue commandBuffer];
+                [cb encodeWaitForEvent:ctx->shared_event value:eit->second.recorded_seq];
+                [cb commit];
+                sit->second.last_cmd_buf = cb;
+            }
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_LAUNCH_BATCH) {
+            if (payload_len < sizeof(BsBatchHeader)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            const BsBatchHeader *bh = (const BsBatchHeader *)payload;
+            auto sit = ctx->streams.find(bh->stream_id);
+            if (sit == ctx->streams.end()) sit = ctx->streams.find(0);
+
+            id<MTLCommandBuffer> cb = [sit->second.queue commandBuffer];
+            id<MTLComputeCommandEncoder> cenc = nil;
+            id<MTLBlitCommandEncoder> benc = nil;
+            bool residency_bound = false;
+
+            size_t off = sizeof(BsBatchHeader);
+            uint32_t err_code = BS_OK;
+            for (uint32_t i = 0; i < bh->op_count; ++i) {
+                if (off + 4 > payload_len) { err_code = BS_ERR_INVALID_ARGUMENT; break; }
+                uint32_t kind = 0;
+                memcpy(&kind, payload + off, 4);
+
+                if (kind == BS_BATCH_OP_LAUNCH) {
+                    if (off + sizeof(BsBatchLaunchOp) > payload_len) { err_code = BS_ERR_INVALID_ARGUMENT; break; }
+                    const BsBatchLaunchOp *op = (const BsBatchLaunchOp *)(payload + off);
+                    off += sizeof(BsBatchLaunchOp);
+                    if (off + op->param_bytes_len > payload_len) { err_code = BS_ERR_INVALID_ARGUMENT; break; }
+                    const uint8_t *pbytes = payload + off;
+                    off += (size_t)bs_align_up_64(op->param_bytes_len, 8);
+
+                    auto kit = ctx->kernels.find(op->kernel_handle);
+                    if (kit == ctx->kernels.end()) {
+                        err_code = BS_ERR_NOT_FOUND;
+                        break;
+                    }
+                    if (!kit->second.pso && !bs_ensure_kernel_pso_locked(ctx, kit->second)) {
+                        err_code = BS_ERR_COMPILE_FAILED;
+                        break;
+                    }
+                    const BsKernel &k = kit->second;
+                    auto mit = ctx->modules.find(k.module_id);
+                    id<MTLBuffer> constBuf = (mit != ctx->modules.end() && mit->second.const_buf)
+                        ? mit->second.const_buf
+                        : ctx->dummy_const_buf;
+
+                    uint32_t gx = op->grid_x ? op->grid_x : 1;
+                    uint32_t gy = op->grid_y ? op->grid_y : 1;
+                    uint32_t gz = op->grid_z ? op->grid_z : 1;
+                    uint32_t bx = op->block_x ? op->block_x : 1;
+                    uint32_t by = op->block_y ? op->block_y : 1;
+                    uint32_t bz = op->block_z ? op->block_z : 1;
+
+                    id<MTLBuffer> spillBuf = ctx->dummy_const_buf;
+                    if (k.spilled_shared_bytes > 0) {
+                        uint64_t grid_blocks = (uint64_t)gx * (uint64_t)gy * (uint64_t)gz;
+                        uint64_t need = grid_blocks * (uint64_t)k.spilled_shared_bytes;
+                        if (!ctx->spill_smem_buf || ctx->spill_smem_buf.length < need) {
+                            ctx->spill_smem_buf = [ctx->device newBufferWithLength:(NSUInteger)bs_align_up_64(need, 4096)
+                                                                            options:MTLResourceStorageModeShared];
+                            residency_bound = false;
+                        }
+                        if (ctx->spill_smem_buf) {
+                            spillBuf = ctx->spill_smem_buf;
+                        }
+                    }
+
+                    id<MTLBuffer> lmemBuf = ctx->dummy_const_buf;
+                    if (k.local_bytes > 0) {
+                        uint64_t grid_threads = (uint64_t)gx * (uint64_t)gy * (uint64_t)gz *
+                                                (uint64_t)bx * (uint64_t)by * (uint64_t)bz;
+                        uint64_t need_lmem = grid_threads * (uint64_t)k.local_bytes;
+                        if (!ctx->spill_lmem_buf || ctx->spill_lmem_buf.length < need_lmem) {
+                            ctx->spill_lmem_buf = [ctx->device newBufferWithLength:(NSUInteger)bs_align_up_64(need_lmem, 4096)
+                                                                            options:MTLResourceStorageModeShared];
+                            residency_bound = false;
+                        }
+                        if (ctx->spill_lmem_buf) {
+                            lmemBuf = ctx->spill_lmem_buf;
+                        }
+                    }
+
+                    if (benc) { [benc endEncoding]; benc = nil; residency_bound = false; }
+                    if (!cenc) { cenc = [cb computeCommandEncoder]; }
+                    if (!residency_bound) {
+                        MTLResourceUsage rw = MTLResourceUsageRead | MTLResourceUsageWrite;
+                        for (const auto &skv : ctx->slabs) {
+                            [cenc useResource:skv.second.mtl_buf usage:rw];
+                        }
+                        for (const auto &akv : ctx->arrays) {
+                            [cenc useResource:akv.second.mtl_buf usage:rw];
+                        }
+                        for (const auto &sfkv : ctx->surfaces) {
+                            [cenc useResource:sfkv.second.desc_buf usage:MTLResourceUsageRead];
+                        }
+                        for (const auto &mkv : ctx->modules) {
+                            if (mkv.second.const_buf) [cenc useResource:mkv.second.const_buf usage:rw];
+                        }
+                        if (ctx->spill_smem_buf) {
+                            [cenc useResource:ctx->spill_smem_buf usage:rw];
+                        }
+                        if (ctx->spill_lmem_buf) {
+                            [cenc useResource:ctx->spill_lmem_buf usage:rw];
+                        }
+                        residency_bound = true;
+                    }
+
+                    [cenc setComputePipelineState:k.pso];
+                    if (op->param_bytes_len == 0) {
+                        uint8_t z[16] = {0};
+                        [cenc setBytes:z length:sizeof(z) atIndex:0];
+                    } else if (op->param_bytes_len <= 4096) {
+                        [cenc setBytes:pbytes length:op->param_bytes_len atIndex:0];
+                    } else {
+                        id<MTLBuffer> pb = [ctx->device newBufferWithBytes:pbytes
+                                                                    length:op->param_bytes_len
+                                                                   options:MTLResourceStorageModeShared];
+                        [cenc setBuffer:pb offset:0 atIndex:0];
+                    }
+                    [cenc setBuffer:constBuf offset:0 atIndex:1];
+                    [cenc setBuffer:ctx->dummy_surfaces_buf offset:0 atIndex:2];
+                    [cenc setBuffer:ctx->locks_buf offset:0 atIndex:3];
+                    [cenc setBuffer:spillBuf offset:0 atIndex:4];
+                    [cenc setBuffer:lmemBuf offset:0 atIndex:5];
+                    if (k.vft) {
+                        [cenc setVisibleFunctionTable:k.vft atBufferIndex:6];
+                    }
+
+                    if (k.uses_dyn_shared != 0) {
+                        uint32_t dyn_smem = op->shared_mem_bytes ? op->shared_mem_bytes : 16u;
+                        [cenc setThreadgroupMemoryLength:dyn_smem atIndex:0];
+                    }
+
+                    [cenc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
+                         threadsPerThreadgroup:MTLSizeMake(bx, by, bz)];
+                } else if (kind == BS_BATCH_OP_MEMSET) {
+                    if (off + sizeof(BsBatchMemsetOp) > payload_len) { err_code = BS_ERR_INVALID_ARGUMENT; break; }
+                    const BsBatchMemsetOp *op = (const BsBatchMemsetOp *)(payload + off);
+                    off += sizeof(BsBatchMemsetOp);
+                    if (op->count_bytes > 0) {
+                        id<MTLBuffer> buf = nil;
+                        uint64_t boff = 0;
+                        if (bs_find_buf_for_va(ctx, op->dst_gpu_va, &buf, &boff)) {
+                            if (cenc) { [cenc endEncoding]; cenc = nil; }
+                            if (!benc) { benc = [cb blitCommandEncoder]; }
+                            [benc fillBuffer:buf range:NSMakeRange((NSUInteger)boff, (NSUInteger)op->count_bytes) value:(uint8_t)(op->value & 0xFF)];
+                        } else {
+                            err_code = BS_ERR_INVALID_ARGUMENT;
+                            break;
+                        }
+                    }
+                } else if (kind == BS_BATCH_OP_MEMCPY) {
+                    if (off + sizeof(BsBatchMemcpyOp) > payload_len) { err_code = BS_ERR_INVALID_ARGUMENT; break; }
+                    const BsBatchMemcpyOp *op = (const BsBatchMemcpyOp *)(payload + off);
+                    off += sizeof(BsBatchMemcpyOp);
+                    if (op->count_bytes > 0) {
+                        id<MTLBuffer> dbuf = nil, sbuf = nil;
+                        uint64_t doff = 0, soff = 0;
+                        if (bs_find_buf_for_va(ctx, op->dst_gpu_va, &dbuf, &doff) &&
+                            bs_find_buf_for_va(ctx, op->src_gpu_va, &sbuf, &soff)) {
+                            if (cenc) { [cenc endEncoding]; cenc = nil; }
+                            if (!benc) { benc = [cb blitCommandEncoder]; }
+                            [benc copyFromBuffer:sbuf
+                                    sourceOffset:(NSUInteger)soff
+                                        toBuffer:dbuf
+                               destinationOffset:(NSUInteger)doff
+                                            size:(NSUInteger)op->count_bytes];
+                        } else {
+                            err_code = BS_ERR_INVALID_ARGUMENT;
+                            break;
+                        }
+                    }
+                } else {
+                    err_code = BS_ERR_INVALID_ARGUMENT;
+                    break;
+                }
+            }
+
+            if (cenc) { [cenc endEncoding]; cenc = nil; }
+            if (benc) { [benc endEncoding]; benc = nil; }
+            if (err_code != BS_OK) {
+                bs_make_resp_hdr(hdr, out_hdr, err_code, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            [cb commit];
+            sit->second.last_cmd_buf = cb;
+            bool sync_after = (bh->sync_after != 0);
+            if (sync_after) {
+                sit->second.last_cmd_buf = nil;
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            if (sync_after) {
+                [cb waitUntilCompleted];
+            }
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_FUNC_GET_ATTRS) {
+            if (payload_len < sizeof(BsFuncAttrsReq)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            const BsFuncAttrsReq *req = (const BsFuncAttrsReq *)payload;
+            auto kit = ctx->kernels.find(req->kernel_handle);
+            if (kit == ctx->kernels.end()) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_NOT_FOUND, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            if (!kit->second.pso) {
+                bs_ensure_kernel_pso_locked(ctx, kit->second);
+            }
+            BsFuncAttrsResp *resp = (BsFuncAttrsResp *)calloc(1, sizeof(BsFuncAttrsResp));
+            resp->max_threads_per_block = kit->second.max_threads_per_block;
+            resp->shared_size_bytes = kit->second.static_shared_bytes;
+            resp->local_size_bytes = kit->second.local_bytes;
+            resp->num_regs = 32;
+            resp->ptx_version = 84;
+            resp->binary_version = 86;
+            *out_payload = (uint8_t *)resp;
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, sizeof(BsFuncAttrsResp));
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_SURFACE_CREATE) {
+            if (payload_len < sizeof(BsSurfaceDesc)) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            id<MTLBuffer> dbuf = [ctx->device newBufferWithLength:sizeof(BsSurfaceDesc) options:MTLResourceStorageModeShared];
+            memcpy(dbuf.contents, payload, sizeof(BsSurfaceDesc));
+            BsSurface sf;
+            sf.handle = dbuf.gpuAddress;
+            sf.desc_buf = dbuf;
+            ctx->surfaces[sf.handle] = sf;
+            uint64_t *resp = (uint64_t *)calloc(1, sizeof(uint64_t));
+            *resp = sf.handle;
+            *out_payload = (uint8_t *)resp;
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, sizeof(uint64_t));
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_SURFACE_DESTROY) {
+            if (payload_len >= sizeof(uint64_t)) {
+                uint64_t h = 0;
+                memcpy(&h, payload, 8);
+                ctx->surfaces.erase(h);
+            }
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_ARRAY_ALLOC) {
+            if (payload_len < 32) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            uint32_t args[8] = {0};
+            memcpy(args, payload, 32);
+            uint32_t w = std::max(1u, args[0]);
+            uint32_t h = std::max(1u, args[1]);
+            uint32_t d = std::max(1u, args[2]);
+            uint32_t eb = std::max(1u, args[3]);
+            uint32_t pitch = w * eb;
+            uint64_t total = bs_align_up_64((uint64_t)pitch * h * d, 16);
+            id<MTLBuffer> abuf = [ctx->device newBufferWithLength:(NSUInteger)total options:MTLResourceStorageModeShared];
+            if (!abuf) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_OUT_OF_MEMORY, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            memset(abuf.contents, 0, abuf.length);
+            BsArray arr;
+            arr.array_id = ctx->next_array_id++;
+            arr.slab_id = 0;
+            arr.gpu_va = abuf.gpuAddress;
+            arr.width = w;
+            arr.height = h;
+            arr.depth = d;
+            arr.pitch_bytes = pitch;
+            arr.element_bytes = eb;
+            arr.channels = args[4];
+            arr.format_kind = args[5];
+            arr.mtl_buf = abuf;
+            ctx->arrays[arr.array_id] = arr;
+            uint64_t *resp = (uint64_t *)calloc(2, sizeof(uint64_t));
+            resp[0] = arr.array_id;
+            resp[1] = arr.gpu_va;
+            *out_payload = (uint8_t *)resp;
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 16);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_ARRAY_FREE) {
+            if (payload_len >= 8) {
+                uint64_t aid = 0;
+                memcpy(&aid, payload, 8);
+                ctx->arrays.erase(aid);
+            }
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_ARRAY_UPLOAD) {
+            if (payload_len < 16) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            uint64_t aid = 0, byte_off = 0;
+            memcpy(&aid, payload, 8);
+            memcpy(&byte_off, payload + 8, 8);
+            auto ait = ctx->arrays.find(aid);
+            if (ait == ctx->arrays.end() || !ait->second.mtl_buf) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_NOT_FOUND, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            size_t copy_sz = payload_len - 16;
+            if (byte_off + copy_sz > ait->second.mtl_buf.length) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
+            memcpy((uint8_t *)ait->second.mtl_buf.contents + byte_off, payload + 16, copy_sz);
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        bs_make_resp_hdr(hdr, out_hdr, BS_ERR_NOT_SUPPORTED, 0);
+        pthread_mutex_unlock(&ctx->lock);
+        return -1;
+    }
+}
+
+extern "C" int bs_metal_send_response(
+    int                client_fd,
+    const BsMsgHeader *hdr,
+    const uint8_t     *payload,
+    int                fd_to_send
+) {
+    struct iovec iov;
+    iov.iov_base = (void *)hdr;
+    iov.iov_len = sizeof(*hdr);
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+
+    char cmsg_buf[CMSG_SPACE(sizeof(int))];
+    if (fd_to_send >= 0) {
+        memset(cmsg_buf, 0, sizeof(cmsg_buf));
+        msg.msg_control = cmsg_buf;
+        msg.msg_controllen = sizeof(cmsg_buf);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &fd_to_send, sizeof(int));
+    }
+
+    ssize_t sent = sendmsg(client_fd, &msg, 0);
+    if (sent != (ssize_t)sizeof(*hdr)) return -1;
+
+    if (hdr->payload_size > 0 && payload) {
+        size_t off = 0;
+        while (off < hdr->payload_size) {
+            ssize_t n = write(client_fd, payload + off, hdr->payload_size - off);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            off += (size_t)n;
+        }
+    }
+    return 0;
+}
+
+extern "C" int bs_metal_compile_ptx_benchmark_ex(
+    BsMetalContext *ctx,
+    const char     *ptx_src,
+    size_t          ptx_len,
+    bool            bypass_cache,
+    uint32_t       *out_kernel_count,
+    uint32_t       *out_kernel_ok_count,
+    uint32_t       *out_spilled_count,
+    double         *out_ptx2msl_ms,
+    double         *out_mtl_ms,
+    int            *out_cache_hit,
+    char           *err_buf,
+    size_t          err_cap
+) {
+    if (!ctx || !ptx_src) return -1;
+    @autoreleasepool {
+        pthread_mutex_lock(&ctx->lock);
+        BsModule mod;
+        std::vector<BsKernel> kerns;
+        std::string diag;
+        bool hit = false;
+        int rc = bs_compile_module_metal(
+            ctx, ptx_src, ptx_len, 999999, bypass_cache, true,
+            &mod, &kerns, &diag, out_ptx2msl_ms, out_mtl_ms, &hit, out_spilled_count);
+        uint32_t ok_cnt = 0;
+        for (const auto &k : kerns) {
+            if (k.compile_ok) ok_cnt++;
+        }
+        if (out_kernel_count) *out_kernel_count = (uint32_t)kerns.size();
+        if (out_kernel_ok_count) *out_kernel_ok_count = ok_cnt;
+        if (out_cache_hit) *out_cache_hit = hit ? 1 : 0;
+        if (err_buf && err_cap > 0) {
+            snprintf(err_buf, err_cap, "%s", diag.c_str());
+        }
+        pthread_mutex_unlock(&ctx->lock);
+        return rc;
+    }
+}
+
+extern "C" int bs_metal_compile_ptx_benchmark(
+    BsMetalContext *ctx,
+    const char     *ptx_src,
+    size_t          ptx_len,
+    bool            bypass_cache,
+    uint32_t       *out_kernel_count,
+    uint32_t       *out_kernel_ok_count,
+    double         *out_ptx2msl_ms,
+    double         *out_mtl_ms,
+    int            *out_cache_hit,
+    char           *err_buf,
+    size_t          err_cap
+) {
+    return bs_metal_compile_ptx_benchmark_ex(
+        ctx, ptx_src, ptx_len, bypass_cache,
+        out_kernel_count, out_kernel_ok_count, nullptr,
+        out_ptx2msl_ms, out_mtl_ms, out_cache_hit,
+        err_buf, err_cap);
+}

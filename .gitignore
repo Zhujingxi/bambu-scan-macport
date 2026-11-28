@@ -1,0 +1,44 @@
+# Proprietary vendor installer & extracted assets (NEVER commit or distribute)
+*.exe
+*.msi
+*.dll
+*.so
+*.dylib
+*.model
+*.fatbin
+*.cubin
+*.bspreset
+*.qm
+Bambu_Scan_*
+ExtractedApp/
+ExtractedPTX/
+WinePrefix/
+
+# Keep only synthetic test fixtures in crates/ptx2msl/tests/fixtures/
+*.ptx
+!crates/ptx2msl/tests/fixtures/*.ptx
+
+# Build, cache, and distribution outputs
+build/
+dist/
+target/
+.build/
+vendor/
+native/engine/bambuscan-engine
+tests/sr_harness/sr_native_test
+tests/sr_harness/sr_test_server
+*.metallib
+*.binarchive
+*.air
+*.dmg
+*.app/
+*.icns
+*.o
+*.a
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
