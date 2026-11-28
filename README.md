@@ -14,7 +14,7 @@ Tested with Bambu Scan `01.00.00.50` on Apple Silicon (macOS 14+).
 
 | Feature | Status |
 | --- | --- |
-| App UI and 3D viewport (OpenGL 4.6 via Mesa llvmpipe on the CPU) | ✅ |
+| App UI and 3D viewport (OpenGL 4.6 via Mesa zink on the GPU on macOS 26+, llvmpipe on the CPU before that) | ✅ |
 | CUDA compute on Metal 3 (fusion, meshing, calibration) | ✅ |
 | Texture restoration and super-resolution on Metal | ✅ |
 | Connecting over the scanner's Wi-Fi hotspot | ✅ |
@@ -87,10 +87,11 @@ Run `--headless-smoke` first. Logs are in `~/Library/Application Support/BambuSc
 | Wi-Fi scan shows no networks or blank SSIDs | Enable **Location Services** for **Bambu Scan** in **System Settings → Privacy & Security → Location Services**. |
 | Internet drops while connected to the scanner | Expected: Wi-Fi is joined to the scanner's hotspot. Use wired Ethernet if you need both. |
 | Shader errors after a macOS update | Click **Clear Metal Shader Cache** in the menu bar and relaunch. |
+| 3D view draws wrongly or crashes on the GPU | Start with CPU rendering: `open --env BAMBUSCAN_GL=llvmpipe "/Applications/Bambu Scan.app"`. |
 
 ## Build from source
 
-You need an Apple Silicon Mac (macOS 14+) with Xcode Command Line Tools, [Rust](https://rustup.rs/), `mingw-w64` (`brew install mingw-w64`), `python3`, and Wine Stable at `/Applications/Wine Stable.app` (or set `BAMBUSCAN_WINE_SRC` to the Wine runtime directory).
+You need an Apple Silicon Mac (macOS 14+) with Xcode Command Line Tools, [Rust](https://rustup.rs/), `mingw-w64` (`brew install mingw-w64`), `python3`, and Wine Stable at `/Applications/Wine Stable.app` (or set `BAMBUSCAN_WINE_SRC` to the Wine runtime directory). The GPU OpenGL build ([`wine-dlls/mesa-kk`](wine-dlls/mesa-kk/Makefile)) also needs [`uv`](https://docs.astral.sh/uv/), `bison` 3 and, for Mesa's build-time compilers, `brew install bison llvm spirv-llvm-translator libclc spirv-tools pkgconf`.
 
 ```bash
 # Build all components and package dist/BambuScan-0.1.0-arm64.dmg
@@ -113,7 +114,7 @@ Bambu Scan doesn't work on macOS under plain Wine. This repo fixes each problem:
 | Setting up Wine, Rosetta 2 and the app by hand | First-run wizard imports the official installer into an isolated Wine prefix | [`macos-app/`](macos-app/) |
 | No NVIDIA GPU or CUDA 12 on Apple Silicon | Translates CUDA PTX kernels to Metal 3 (`ptx2msl`) and bridges `cudart64_12.dll` to a native arm64 Metal engine | [`crates/ptx2msl/`](crates/ptx2msl/), [`native/metal-runtime/`](native/metal-runtime/), [`wine-dlls/cudart64_12/`](wine-dlls/cudart64_12/) |
 | Texture restoration and super-resolution require TensorRT | Native Metal/MPS replacement behind `rc_super_resolution.dll` and a `nvinfer_10.dll` stub | [`native/sr-runtime/`](native/sr-runtime/), [`wine-dlls/rc_super_resolution/`](wine-dlls/rc_super_resolution/), [`wine-dlls/nvinfer_10/`](wine-dlls/nvinfer_10/) |
-| macOS OpenGL stops at 4.1, but the 3D viewport needs 4.6 | Bundles stock Mesa llvmpipe to run OpenGL shaders from the locally imported Windows app | [`scripts/build_dmg.sh`](scripts/build_dmg.sh), [`packaging/MESA_NOTICE.txt`](packaging/MESA_NOTICE.txt) |
+| macOS OpenGL stops at 4.1, but the 3D viewport needs 4.6 | On macOS 26+, bundles Mesa zink (GL on Vulkan) and Mesa's KosmicKrisp Vulkan driver (Vulkan on Metal 4, with geometry shaders), both built from a pinned Mesa commit (plus a small generic KosmicKrisp fix for apps with more than 32 GL windows), so the viewport renders on the GPU; KosmicKrisp is selected for Wine at launch through a small `libMoltenVK.dylib` shim, leaving Wine's MoltenVK untouched. Stock Mesa llvmpipe stays as the CPU fallback on older macOS and with `BAMBUSCAN_GL=llvmpipe` | [`wine-dlls/mesa-kk`](wine-dlls/mesa-kk/Makefile), [`scripts/build_dmg.sh`](scripts/build_dmg.sh), [`packaging/MESA_NOTICE.txt`](packaging/MESA_NOTICE.txt) |
 | The app can't control Wi-Fi to join the scanner's hotspot | Replacement `wlanapi.dll` bridged to macOS CoreWLAN | [`wine-dlls/wlanapi/`](wine-dlls/wlanapi/), [`native/wlan-runtime/`](native/wlan-runtime/) |
 | VRAM check fails on Unified Memory | Replacement `gpu_info.dll` reporting Unified Memory capacity | [`wine-dlls/gpu_info/`](wine-dlls/gpu_info/) |
 | Missing C11 threading symbols under Wine | Minimal `vcruntime140_threads.dll` backed by Win32 primitives | [`wine-dlls/vcruntime140_threads/`](wine-dlls/vcruntime140_threads/) |
