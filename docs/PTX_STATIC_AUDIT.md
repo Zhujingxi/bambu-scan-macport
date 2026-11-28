@@ -2,7 +2,7 @@
 
 This document records the complete static extraction and instruction/memory/API audit of all Windows binaries (`*.dll`, `*.exe`) in Bambu Scan (`ExtractedApp/`), along with Apple Silicon (`arm64` / Metal) compatibility cliff risks and implementation guidance for `ptx2msl` and the macOS CUDA/GPU shim layer.
 
-All figures below were generated and verified directly by [ptx_audit.py](file:///Users/ying/.t3/projects/bambus1-macport/tools/ptx_audit.py) against:
+All figures below were generated and verified directly by [ptx_audit.py](../tools/ptx_audit.py) against:
 
 - **Input Windows binaries**: `~/Library/Application Support/BambuScan/ExtractedApp` (`272` PE binaries)
 - **Canonical extracted PTX**: `~/Library/Application Support/BambuScan/ExtractedPTX/<dll_stem>/mod_XXXX_sm89.ptx` (`46` modules)
@@ -155,7 +155,7 @@ Zero references to `%warpid`, `%nwarpid`, `%smid`, `%clock`, `%clock64`, or `%gl
 | `caitlyn.dll` | 0 | 0 | 0 / 0 B | 0 / 0 B | 0 | 0 / 0 B |
 | **Total** | **83** | **24** | **56 / 60,712 B** | **64 / 74,464 B** | **0** | **386 / 7,375,898 B** |
 
-*(Note: In [ptx_inventory.json](file:///Users/ying/Library/Application%20Support/BambuScan/Audit/ptx_inventory.json), `global_mem_decls_count = 400` counts all `400` module-scope memory declarations across canonical modules: `386` `.global` declarations totaling `7,375,898` B plus `14` `.extern .shared` `shmem[]` module declarations.)*
+*(Note: In `ptx_inventory.json`, `global_mem_decls_count = 400` counts all `400` module-scope memory declarations across canonical modules: `386` `.global` declarations totaling `7,375,898` B plus `14` `.extern .shared` `shmem[]` module declarations.)*
 
 Key observations for `ptx2msl` / Metal runtime:
 - **`.local` (`56` kernels / `8` `.func`, `74,464` B max total static stack)**: Largest static `.local` frames are `Mesh.dll` `filterKernel` and `multifilterKernel` (`10,848` B each), `multiresreconstruction.dll` `leafInitNormalKernel` (`7,136` B) & `leafStartEndN_Kernel` (`6,992` B), `DeepFusion.dll` `computeMeshSingleRGBKernel` (`4,272` B) & `computeMeshSingleKernel` (`4,248` B), `point_fusion::computeRayCastingKernel` (`3,088` B), and `dragon.dll` `filterCudaKDKernel` (`2,160` B). Because Metal `thread` address space spills large private arrays to device memory anyway (and huge register pressure causes shader compile slowdowns), `ptx2msl` must map `.local` arrays `<= ~256` B to `thread` arrays and spill large `.local` allocations (`10,848` B) or `DeepFusion` helper `.local` frames (`march_cube` `3,712` B) into per-thread scratch device buffers or thread-local `thread uint8_t local_mem[N]` only after verifying Apple Metal compiler stack limits!
@@ -247,8 +247,8 @@ On Apple Silicon (`M1`–`M5 Max`), `MTLDevice.maxThreadgroupMemoryLength` is st
 ### Risk 3: Texture & Surface Instructions (`2` `sust` Ops)
 
 - `tex.*`: **`0`** | `tld4.*`: **`0`** | `suld.*`: **`0`** | `.texref` / `.surfref`: **`0`**
-- `sust.*`: **`2`** occurrences of `sust.b.2d.b32.trap [%rd2, {%r14, %r2}], {%r13};` and `sust.b.2d.b32.trap [%rd3, {%r14, %r2}], {%r12};` in **`embroidery.dll`** (`mod_0000_sm89.ptx`, kernel `_Z31UnpackRenderTargetSurfaceKernelPKyyyii`).
-- Notice PTX passes **bindless `u64` `cudaSurfaceObject_t` handles** (`%rd2`, `%rd3`), and `%r14 = %r1 << 2` (`x * sizeof(uint32_t)` — PTX surface coordinates in `.b` mode use **byte** offset on X (`x * 4`) and element index on Y!).
+- The render-target unpacking kernel uses two 32-bit stores to two-dimensional surfaces with trap bounds checking.
+- The stores use 64-bit CUDA surface handles, byte offsets on X, and row indices on Y.
 - `embroidery.dll` correspondingly imports `cudaCreateSurfaceObject`, `cudaDestroySurfaceObject`, and `cudaMemcpyToArray`.
 
 **Recommendation for `ptx2msl` & runtime**:
