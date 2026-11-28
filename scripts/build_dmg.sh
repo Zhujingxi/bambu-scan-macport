@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-shopt -s nullglob
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="0.1.0"
@@ -49,21 +48,24 @@ if [[ -d "$WINE_SRC" ]]; then
   WINE_DEST="$APP_DIR/Contents/Resources/wine"
   ditto "$WINE_SRC" "$WINE_DEST"
 
-  # Trim Wine Gecko & Mono installers (~300 MB bloat not needed by Bambu Scan)
-  rm -rf "$WINE_DEST/share/wine/gecko" "$WINE_DEST/share/wine/mono"
+  # Remove optional Wine installers and any graphics overrides in the source runtime.
+  rm -rf "$WINE_DEST/share/wine/gecko" "$WINE_DEST/share/wine/mono" "$WINE_DEST/mesa" "$WINE_DEST/mesa-zink"
 
   # Inject built PE64 DLLs and Unix .so libraries
   mkdir -p "$WINE_DEST/lib/wine/x86_64-windows" "$WINE_DEST/lib/wine/x86_64-unix"
   # wine-dlls/setupapi is a forwarding proxy: keep Wine's original under the name it forwards to
   python3 "$ROOT/wine-dlls/setupapi/rename_original.py" "$WINE_SRC/lib/wine/x86_64-windows/setupapi.dll" "$WINE_DEST/lib/wine/x86_64-windows/setupapw.dll"
-  for dll in "$BUILD_DIR/wine-plugins/x86_64-windows/"*.dll "$BUILD_DIR/wine-plugins/x86_64-windows/"*.sys; do
-    if [[ -f "$dll" ]]; then
-      cp -f "$dll" "$WINE_DEST/lib/wine/x86_64-windows/"
+  for name in cudart64_12.dll gpu_info.dll nvinfer_10.dll rc_super_resolution.dll setupapi.dll \
+    vcomp140.dll vcruntime140_threads.dll wineusb.sys winusb.dll wlanapi.dll; do
+    plugin="$BUILD_DIR/wine-plugins/x86_64-windows/$name"
+    if [[ -f "$plugin" || "$ALLOW_PARTIAL" != "1" ]]; then
+      cp -f "$plugin" "$WINE_DEST/lib/wine/x86_64-windows/"
     fi
   done
-  for so in "$BUILD_DIR/wine-plugins/x86_64-unix/"*.so; do
-    if [[ -f "$so" ]]; then
-      cp -f "$so" "$WINE_DEST/lib/wine/x86_64-unix/"
+  for name in cudart64_12.so rc_super_resolution.so wineusb.so wlanapi.so; do
+    plugin="$BUILD_DIR/wine-plugins/x86_64-unix/$name"
+    if [[ -f "$plugin" || "$ALLOW_PARTIAL" != "1" ]]; then
+      cp -f "$plugin" "$WINE_DEST/lib/wine/x86_64-unix/"
     fi
   done
 
@@ -87,15 +89,6 @@ if [[ -d "$WINE_SRC" ]]; then
   mkdir -p "$WINE_DEST/mesa"
   bsdtar -xf "$MESA_7Z" -C "$WINE_DEST/mesa" --strip-components 1 x64/opengl32.dll x64/libgallium_wgl.dll
   cp -f "$ROOT/packaging/MESA_NOTICE.txt" "$WINE_DEST/mesa/"
-  # GPU OpenGL (zink on MoltenVK), built from source by wine-dlls/mesa-zink; the launcher prefers it
-  # and falls back to the llvmpipe copy above with BAMBUSCAN_GL=llvmpipe
-  ZINK_OUT="$ROOT/wine-dlls/mesa-zink/build/mesa"
-  if [[ -f "$ZINK_OUT/libgallium_wgl.dll" ]]; then
-    mkdir -p "$WINE_DEST/mesa-zink"
-    cp -f "$ZINK_OUT/opengl32.dll" "$ZINK_OUT/libgallium_wgl.dll" "$ROOT/packaging/MESA_NOTICE.txt" "$WINE_DEST/mesa-zink/"
-  else
-    echo "WARN: $ZINK_OUT missing (make -C wine-dlls/mesa-zink); bundling CPU-only OpenGL"
-  fi
 
   echo "==> Signing Mach-O Wine binaries and Unixlibs"
   while IFS= read -r -d '' bin; do
