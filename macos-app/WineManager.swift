@@ -78,14 +78,6 @@ final class WineManager: @unchecked Sendable {
         if env["WINE_D3D_CONFIG"] == nil, let gpu = MTLCreateSystemDefaultDevice() {
             env["WINE_D3D_CONFIG"] = "VideoMemorySize=\(gpu.recommendedMaxWorkingSetSize >> 20)"
         }
-        if bundledMesaDir?.lastPathComponent == "mesa-zink" {
-            // zink derives GL 2.1 on MoltenVK (no geometry shaders); mesa-zink emulates the ones SceneRenderer uses
-            env["MESA_GL_VERSION_OVERRIDE"] = "4.6"
-            env["MESA_GLSL_VERSION_OVERRIDE"] = "460"
-            // native-macOS zink sets this through the MoltenVK API, which Wine's Vulkan does not expose
-            env["MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE"] = "1"
-            env["MVK_CONFIG_LOG_LEVEL"] = env["MVK_CONFIG_LOG_LEVEL"] ?? "1"
-        }
         return env
     }
 
@@ -401,22 +393,9 @@ final class WineManager: @unchecked Sendable {
         try syncFiles(["wineusb.sys"], from: peDir, to: sys32.appendingPathComponent("drivers", isDirectory: true))
     }
 
-    /// Mesa build for `Bambu Scan.exe`: macOS OpenGL stops at 4.1 and SceneRenderer's GLSL 440-460 shaders
-    /// draw nothing there. `mesa-zink` (wine-dlls/mesa-zink) renders on the GPU through MoltenVK; `mesa` is
-    /// llvmpipe on the CPU, kept as the fallback (`BAMBUSCAN_GL=llvmpipe`).
-    private var bundledMesaDir: URL? {
-        guard let wine = paths.bundledWineRootURL() else { return nil }
-        let zink = wine.appendingPathComponent("mesa-zink", isDirectory: true)
-        if ProcessInfo.processInfo.environment["BAMBUSCAN_GL"] != "llvmpipe",
-           FileManager.default.fileExists(atPath: zink.appendingPathComponent("libgallium_wgl.dll").path) {
-            return zink
-        }
-        return wine.appendingPathComponent("mesa", isDirectory: true)
-    }
-
-    /// Copies the chosen Mesa next to `Bambu Scan.exe`; `opengl32=n,b` loads it, else Wine's builtin.
+    /// Installs Mesa llvmpipe alongside the locally imported application for OpenGL 4.6.
     private func installBundledMesa() throws {
-        guard let mesaDir = bundledMesaDir else { return }
+        guard let mesaDir = paths.bundledWineRootURL()?.appendingPathComponent("mesa", isDirectory: true) else { return }
         try syncFiles(["opengl32.dll", "libgallium_wgl.dll"], from: mesaDir, to: paths.extractedAppDir)
     }
 
@@ -443,7 +422,9 @@ final class WineManager: @unchecked Sendable {
         let proc = Process()
         proc.executableURL = wineURL
         proc.arguments = ["C:\\BambuScan\\Bambu Scan.exe"]
-        proc.environment = buildWineEnvironment()
+        var env = buildWineEnvironment()
+        env["GALLIUM_DRIVER"] = "llvmpipe"
+        proc.environment = env
         proc.currentDirectoryURL = paths.extractedAppDir
         proc.standardOutput = logHandle
         proc.standardError = logHandle

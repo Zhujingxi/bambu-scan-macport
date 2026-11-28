@@ -10,10 +10,9 @@ THREADTOP := $(OUT_DIR)/threadtop.exe
 GLBENCH := $(OUT_DIR)/glbench.exe
 FBOPROBE := $(OUT_DIR)/fboprobe.exe
 VKFMTPROBE := $(OUT_DIR)/vkfmtprobe.exe
-GSTEST := $(OUT_DIR)/gstest.exe
 DXGIPROBE := $(OUT_DIR)/dxgiprobe.exe
 
-EXES := $(GLPROBE) $(VCOMP_TEST) $(WSHOT) $(WUIA) $(THREADTOP) $(GLBENCH) $(FBOPROBE) $(VKFMTPROBE) $(GSTEST) $(DXGIPROBE)
+EXES := $(GLPROBE) $(VCOMP_TEST) $(WSHOT) $(WUIA) $(THREADTOP) $(GLBENCH) $(FBOPROBE) $(VKFMTPROBE) $(DXGIPROBE)
 
 all: $(EXES)
 
@@ -43,9 +42,6 @@ $(FBOPROBE): fboprobe.c | $(OUT_DIR)
 
 $(VKFMTPROBE): vkfmtprobe.c | $(OUT_DIR)
 	$(MINGW_CC) -O2 -Wall vkfmtprobe.c -o $(VKFMTPROBE)
-
-$(GSTEST): gstest.c | $(OUT_DIR)
-	$(MINGW_CC) -O2 -Wall gstest.c -o $(GSTEST) -lopengl32 -lgdi32 -luser32
 
 $(DXGIPROBE): dxgiprobe.c | $(OUT_DIR)
 	$(MINGW_CC) -O2 -Wall dxgiprobe.c -o $(DXGIPROBE) -ldxgi -luuid
