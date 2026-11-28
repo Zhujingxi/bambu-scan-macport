@@ -52,7 +52,7 @@ if [[ -d "$WINE_SRC" ]]; then
   ditto "$WINE_SRC" "$WINE_DEST"
 
   # Remove optional Wine installers and any graphics overrides in the source runtime.
-  rm -rf "$WINE_DEST/share/wine/gecko" "$WINE_DEST/share/wine/mono" "$WINE_DEST/mesa" "$WINE_DEST/mesa-zink"
+  rm -rf "$WINE_DEST/share/wine/gecko" "$WINE_DEST/share/wine/mono" "$WINE_DEST/mesa" "$WINE_DEST/mesa-zink" "$WINE_DEST/mesa-kk"
 
   # Inject built PE64 DLLs and Unix .so libraries
   mkdir -p "$WINE_DEST/lib/wine/x86_64-windows" "$WINE_DEST/lib/wine/x86_64-unix"
@@ -92,6 +92,17 @@ if [[ -d "$WINE_SRC" ]]; then
   mkdir -p "$WINE_DEST/mesa"
   bsdtar -xf "$MESA_7Z" -C "$WINE_DEST/mesa" --strip-components 1 x64/opengl32.dll x64/libgallium_wgl.dll
   cp -f "$ROOT/packaging/MESA_NOTICE.txt" "$WINE_DEST/mesa/"
+  # GPU OpenGL (zink on KosmicKrisp, macOS 26+), built from source by wine-dlls/mesa-kk; the launcher prefers
+  # it and falls back to the llvmpipe copy above on older macOS or with BAMBUSCAN_GL=llvmpipe
+  KK_OUT="$ROOT/wine-dlls/mesa-kk/build"
+  if [[ -f "$KK_OUT/mesa/libgallium_wgl.dll" && -f "$KK_OUT/vulkan/libMoltenVK.dylib" ]]; then
+    mkdir -p "$WINE_DEST/mesa-kk/vulkan"
+    cp -f "$KK_OUT/mesa/opengl32.dll" "$KK_OUT/mesa/libgallium_wgl.dll" "$ROOT/packaging/MESA_NOTICE.txt" "$WINE_DEST/mesa-kk/"
+    cp -f "$KK_OUT/vulkan/libMoltenVK.dylib" "$KK_OUT/vulkan/libvulkan_kosmickrisp.dylib" "$WINE_DEST/mesa-kk/vulkan/"
+  elif [[ "$ALLOW_PARTIAL" != "1" ]]; then
+    echo "ERROR: $KK_OUT missing the GPU OpenGL build (make -C wine-dlls/mesa-kk)" >&2
+    exit 1
+  fi
 
   echo "==> Signing Mach-O Wine binaries and Unixlibs"
   while IFS= read -r -d '' bin; do

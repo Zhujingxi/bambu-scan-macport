@@ -389,10 +389,38 @@ final class WineManager: @unchecked Sendable {
         try syncFiles(["wineusb.sys"], from: peDir, to: sys32.appendingPathComponent("drivers", isDirectory: true))
     }
 
-    /// Installs Mesa llvmpipe alongside the locally imported application for OpenGL 4.6.
+    /// Mesa build for `Bambu Scan.exe`: macOS OpenGL stops at 4.1 and SceneRenderer's GLSL 440-460 shaders
+    /// draw nothing there. `mesa-kk` (wine-dlls/mesa-kk) is zink on KosmicKrisp, on the GPU, and needs Metal 4
+    /// (macOS 26); `mesa` is llvmpipe on the CPU, kept as the fallback (`BAMBUSCAN_GL=llvmpipe`).
+    private var bundledMesaDir: URL? {
+        guard let wine = paths.bundledWineRootURL() else { return nil }
+        let kk = wine.appendingPathComponent("mesa-kk", isDirectory: true)
+        if ProcessInfo.processInfo.environment["BAMBUSCAN_GL"] != "llvmpipe",
+           ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)),
+           FileManager.default.fileExists(atPath: kk.appendingPathComponent("libgallium_wgl.dll").path),
+           FileManager.default.fileExists(atPath: kk.appendingPathComponent("vulkan/libMoltenVK.dylib").path) {
+            return kk
+        }
+        return wine.appendingPathComponent("mesa", isDirectory: true)
+    }
+
+    /// Copies the chosen Mesa next to `Bambu Scan.exe`; `opengl32=n,b` loads it, else Wine's builtin.
     private func installBundledMesa() throws {
-        guard let mesaDir = paths.bundledWineRootURL()?.appendingPathComponent("mesa", isDirectory: true) else { return }
+        guard let mesaDir = bundledMesaDir else { return }
         try syncFiles(["opengl32.dll", "libgallium_wgl.dll"], from: mesaDir, to: paths.extractedAppDir)
+    }
+
+    /// Environment for the chosen Mesa build.
+    private func mesaEnvironment(_ env: inout [String: String]) {
+        guard let mesaDir = bundledMesaDir, mesaDir.lastPathComponent == "mesa-kk" else {
+            env["GALLIUM_DRIVER"] = "llvmpipe"
+            return
+        }
+        // KosmicKrisp has no transform feedback or fp64, so zink derives GL 2.1; SceneRenderer uses neither
+        env["MESA_GL_VERSION_OVERRIDE"] = "4.6"
+        env["MESA_GLSL_VERSION_OVERRIDE"] = "460"
+        // Wine dlopens libMoltenVK.dylib by name; this directory's copy forwards to KosmicKrisp
+        env["DYLD_LIBRARY_PATH"] = mesaDir.appendingPathComponent("vulkan", isDirectory: true).path
     }
 
     /// Prepares CUDA shaders, then starts `Bambu Scan.exe` under Wine.
@@ -419,7 +447,7 @@ final class WineManager: @unchecked Sendable {
         proc.executableURL = wineURL
         proc.arguments = ["C:\\BambuScan\\Bambu Scan.exe"]
         var env = buildWineEnvironment()
-        env["GALLIUM_DRIVER"] = "llvmpipe"
+        mesaEnvironment(&env)
         env["BAMBUSCAN_REQUIRE_PRECOMPILED"] = "1"
         proc.environment = env
         proc.currentDirectoryURL = paths.extractedAppDir
