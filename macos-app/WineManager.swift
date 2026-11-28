@@ -49,6 +49,13 @@ final class WineManager: @unchecked Sendable {
     private var engineProcess: Process?
     private var wineProcess: Process?
 
+    var runningWinePID: Int32? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let proc = wineProcess, proc.isRunning else { return nil }
+        return proc.processIdentifier
+    }
+
     private init() {}
 
     func buildWineEnvironment(dllOverrides: String? = nil) -> [String: String] {
@@ -56,7 +63,7 @@ final class WineManager: @unchecked Sendable {
         env["WINEPREFIX"] = paths.winePrefixDir.path
         env["WINEARCH"] = "win64"
         env["WINEDLLOVERRIDES"] = dllOverrides
-            ?? "winemenubuilder.exe=d;mscoree=d;mshtml=d;cudart64_12=b;rc_super_resolution=b;wlanapi=b;nvinfer_10=b;gpu_info=b;vcruntime140_threads=b;vcomp140=n,b;opengl32=n,b"
+            ?? "winemenubuilder.exe=d;mscoree=d;mshtml=d;cudart64_12=b;rc_super_resolution=b;wlanapi=b;nvinfer_10=b;nvml=b;gpu_info=b;vcruntime140_threads=b;vcomp140=n,b;opengl32=n,b"
         if let customDebug = env["BAMBUSCAN_WINEDEBUG"], !customDebug.isEmpty {
             env["WINEDEBUG"] = customDebug
         } else {
@@ -127,6 +134,7 @@ final class WineManager: @unchecked Sendable {
             if let regText = try? String(contentsOf: userReg, encoding: .utf8),
                (!regText.contains("\"cudart64_12\"=\"builtin\"")
                 || !regText.contains("\"gpu_info\"=\"builtin\"")
+                || !regText.contains("\"nvml\"=\"builtin\"")
                 || !regText.contains("\"Personal\"=\"E:\\\\\"")
                 || !regText.contains("\"RetinaMode\"=\"y\"")
                 || !systemText.contains("[System\\\\ControlSet001\\\\Services\\\\wineusb]")) {
@@ -195,6 +203,7 @@ final class WineManager: @unchecked Sendable {
         "rc_super_resolution"="builtin"
         "wlanapi"="builtin"
         "nvinfer_10"="builtin"
+        "nvml"="builtin"
         "gpu_info"="builtin"
         "vcruntime140_threads"="builtin"
 
@@ -376,12 +385,15 @@ final class WineManager: @unchecked Sendable {
                 "rc_super_resolution.dll",
                 "wlanapi.dll",
                 "nvinfer_10.dll",
+                "nvml.dll",
                 "gpu_info.dll",
                 "vcruntime140_threads.dll",
                 "vcomp140.dll",
                 "winusb.dll",
                 "setupapi.dll",
                 "setupapw.dll",
+                "advapi32.dll",
+                "advapi3w.dll",
             ],
             from: peDir,
             to: sys32
@@ -424,7 +436,7 @@ final class WineManager: @unchecked Sendable {
     }
 
     /// Prepares CUDA shaders, then starts `Bambu Scan.exe` under Wine.
-    func launchBambuScan(onTermination: @escaping @Sendable (Int32) -> Void) throws {
+    func launchBambuScan(initialURL: URL? = nil, onTermination: @escaping @Sendable (Int32) -> Void) throws {
         guard paths.isAppInstalled else {
             throw WineManagerError.appNotInstalled(paths.bambuScanExe.path)
         }
@@ -445,7 +457,11 @@ final class WineManager: @unchecked Sendable {
 
         let proc = Process()
         proc.executableURL = wineURL
-        proc.arguments = ["C:\\BambuScan\\Bambu Scan.exe"]
+        var arguments = ["C:\\BambuScan\\Bambu Scan.exe"]
+        if let initialURL {
+            arguments.append(initialURL.absoluteString)
+        }
+        proc.arguments = arguments
         var env = buildWineEnvironment()
         mesaEnvironment(&env)
         env["BAMBUSCAN_REQUIRE_PRECOMPILED"] = "1"
@@ -474,6 +490,35 @@ final class WineManager: @unchecked Sendable {
         lock.lock()
         wineProcess = proc
         lock.unlock()
+    }
+
+    /// Forwards a `bambu-scan://` callback URL to the running `Bambu Scan.exe` instance via its single-instance IPC.
+    func forwardCallbackURL(_ url: URL) {
+        guard paths.isAppInstalled, let wineURL = paths.wineBinaryURL() else {
+            return
+        }
+        let urlString = url.absoluteString
+        let scheme = url.scheme ?? "unknown"
+        let host = url.host ?? ""
+        DispatchQueue.global(qos: .userInitiated).async {
+            let proc = Process()
+            proc.executableURL = wineURL
+            proc.arguments = ["C:\\BambuScan\\Bambu Scan.exe", urlString]
+            var env = self.buildWineEnvironment()
+            self.mesaEnvironment(&env)
+            env["BAMBUSCAN_REQUIRE_PRECOMPILED"] = "1"
+            proc.environment = env
+            proc.currentDirectoryURL = self.paths.extractedAppDir
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                fputs("[BambuScanLauncher] Forwarded \(scheme)://\(host) callback URL (exit \(proc.terminationStatus))\n", stderr)
+            } catch {
+                fputs("[BambuScanLauncher] Failed to forward \(scheme)://\(host) callback URL: \(error.localizedDescription)\n", stderr)
+            }
+        }
     }
 
     /// Runs headless verification: preflight, engine startup + socket readiness, Wine prefix & hygiene, and Wine cmd smoke check.

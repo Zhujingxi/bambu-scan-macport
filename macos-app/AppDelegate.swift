@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 import Foundation
 
 @MainActor
@@ -8,8 +9,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var appLocationMenuItem: NSMenuItem?
     private var statusLocationMenuItem: NSMenuItem?
     private var isResettingAndQuitting = false
+    private var pendingCallbackURLs: [URL] = []
+    private var wineLaunched = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Ensure Launch Services knows this bundle handles bambu-scan:// even when run outside /Applications.
+        LSRegisterURL(Bundle.main.bundleURL as CFURL, true)
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleLocationAuthChanged),
@@ -22,8 +27,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startWorkflow()
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let callbackURLs = urls.filter { $0.scheme?.lowercased() == "bambu-scan" }
+        guard !callbackURLs.isEmpty else { return }
+
+        if wineLaunched {
+            for url in callbackURLs {
+                WineManager.shared.forwardCallbackURL(url)
+            }
+            activateWineWindow()
+        } else {
+            pendingCallbackURLs.append(contentsOf: callbackURLs)
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if activateWineWindow() {
+            return false
+        }
+        if let window = setupWindowController?.window {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        return false
+    }
+
+    @discardableResult
+    private func activateWineWindow() -> Bool {
+        guard let pid = WineManager.shared.runningWinePID,
+              let wineApp = NSRunningApplication(processIdentifier: pid) else {
+            return false
+        }
+        wineApp.activate(options: [.activateAllWindows])
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -35,6 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func startWorkflow() {
         let report = Preflight.run()
         if !report.isAppleSilicon || !report.supportsMetal3 {
+            NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.alertStyle = .critical
             alert.messageText = "Unsupported Hardware"
@@ -54,6 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showSetupWindow() {
+        NSApp.setActivationPolicy(.regular)
         if setupWindowController == nil {
             setupWindowController = InstallerSetupWindowController { [weak self] in
                 self?.launchBambuScanProcess()
@@ -72,6 +114,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         AppIcon.applyFromInstalledApp()
+        // Wine registers its own foreground Dock icon for Bambu Scan.exe; keep the launcher as a menu bar accessory so only one icon appears in the Dock.
+        if NSApp.activationPolicy() != .accessory {
+            NSApp.setActivationPolicy(.accessory)
+        }
+
+        let initialURL = pendingCallbackURLs.isEmpty ? nil : pendingCallbackURLs.removeFirst()
 
         statusItem?.length = NSStatusItem.variableLength
         statusItem?.button?.title = "Preparing CUDA shaders…"
@@ -83,9 +131,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
             do {
-                try WineManager.shared.launchBambuScan { exitCode in
+                try WineManager.shared.launchBambuScan(initialURL: initialURL) { exitCode in
                     DispatchQueue.main.async {
+                        self.wineLaunched = false
                         if exitCode != 0 && exitCode != 15 {
+                            NSApp.activate(ignoringOtherApps: true)
                             let alert = NSAlert()
                             alert.alertStyle = .warning
                             alert.messageText = "Bambu Scan Exited (Code \(exitCode))"
@@ -99,8 +149,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         NSApp.terminate(nil)
                     }
                 }
+                DispatchQueue.main.async {
+                    self.wineLaunched = true
+                    let queued = self.pendingCallbackURLs
+                    self.pendingCallbackURLs.removeAll()
+                    if !queued.isEmpty {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                            for url in queued {
+                                WineManager.shared.forwardCallbackURL(url)
+                            }
+                            self.activateWineWindow()
+                        }
+                    }
+                }
             } catch {
                 DispatchQueue.main.async {
+                    NSApp.activate(ignoringOtherApps: true)
                     let alert = NSAlert()
                     alert.alertStyle = .critical
                     alert.messageText = "Failed to Start Bambu Scan"
@@ -202,6 +266,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func clearMetalShaderCache() {
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Clear Metal Shader Cache?"
         alert.informativeText = "This removes cached .binarchive and compiled shader files in \(AppPaths.shared.metalCacheDir.path). They will be regenerated on next launch."
@@ -218,6 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func resetAppData() {
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Reset & Remove All Bambu Scan App Data?"

@@ -1,10 +1,18 @@
-/* vcomp140.dll proxy: every export forwards to Wine's vcomp.dll (vcomp140.def) except the 64-bit
- * schedule(dynamic) loop pair, which Wine 11 leaves as aborting stubs. core_grail.dll and post_vale.dll
- * call them while saving a scan. They are mapped onto Wine's 32-bit scheduler in index space:
- * index i stands for iterations [i*k, i*k+k-1], with k = 1 unless the loop has more than 2^32 iterations. */
+/* vcomp140.dll proxy: forwards exports to Wine's vcomp.dll (vcomp140.def) with two fixes:
+ * 1. Newer MSVC (/openmp) sets bit 0x20 (FLAGS_CHUNKED) in _vcomp_for_dynamic_init flags (e.g.
+ *    0x62 = INCREMENT|0x20|DYNAMIC, 0x22 = 0x20|DYNAMIC, 0x63 = INCREMENT|0x20|GUIDED). Wine 11
+ *    only masks off 0x40, logs "unsupported flags", and falls back to GUIDED. For schedule(dynamic)
+ *    with chunksize=1, MSVC omits the inner begin..end loop and only executes iteration `begin`,
+ *    so GUIDED silently skips ~99% of iterations and crashes Mesh.dll during meshing. Stripping
+ *    0x20 restores exact DYNAMIC chunking.
+ * 2. Implements the 64-bit schedule(dynamic) loop pair (_i8), which Wine 11 leaves as aborting
+ *    stubs. core_grail.dll and post_vale.dll call them while saving a scan. They are mapped onto
+ *    Wine's 32-bit scheduler in index space: index i stands for iterations [i*k, i*k+k-1], with
+ *    k = 1 unless the loop has more than 2^32 iterations. */
 #include <windows.h>
 #include <stdint.h>
 
+#define FLAGS_CHUNKED   0x20
 #define FLAGS_INCREMENT 0x40
 #define MAX_DEPTH 8
 
@@ -41,15 +49,28 @@ static BOOL CALLBACK resolve(INIT_ONCE *once, void *param, void **ctx)
     return dyn_init && dyn_next && fls != FLS_OUT_OF_INDEXES;
 }
 
-static struct loops *get_loops(void)
+static BOOL ensure_resolved(void)
 {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    return InitOnceExecuteOnce(&once, resolve, NULL, NULL);
+}
+
+static struct loops *get_loops(void)
+{
     struct loops *t;
 
-    if (!InitOnceExecuteOnce(&once, resolve, NULL, NULL)) return NULL;
+    if (!ensure_resolved()) return NULL;
     if (!(t = FlsGetValue(fls)) && (t = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*t))))
         FlsSetValue(fls, t);
     return t;
+}
+
+void __cdecl bs_vcomp_for_dynamic_init(unsigned int flags, unsigned int first, unsigned int last,
+                                       int step, unsigned int chunksize)
+{
+    if (!ensure_resolved()) return;
+    if (chunksize == 0) chunksize = 1;
+    dyn_init(flags & ~FLAGS_CHUNKED, first, last, step, chunksize);
 }
 
 void __cdecl bs_vcomp_for_dynamic_init_i8(unsigned int flags, uint64_t first, uint64_t last, int64_t step,
@@ -69,10 +90,11 @@ void __cdecl bs_vcomp_for_dynamic_init_i8(unsigned int flags, uint64_t first, ui
     l->k = n > UINT32_MAX ? (n + 0x7fffffff) / 0x80000000 : 1;
     units = (n + l->k - 1) / l->k;
     chunk = (chunksize + l->k - 1) / l->k;
+    if (chunk == 0) chunk = 1;
     if (chunk > UINT32_MAX) chunk = UINT32_MAX;
     /* step 0 makes Wine hand out nothing, so the first next() pops this entry */
-    dyn_init((flags & ~FLAGS_INCREMENT) | FLAGS_INCREMENT, 0, (unsigned int)(units - 1), n ? 1 : 0,
-             (unsigned int)chunk);
+    dyn_init((flags & ~(FLAGS_INCREMENT | FLAGS_CHUNKED)) | FLAGS_INCREMENT, 0, (unsigned int)(units - 1),
+             n ? 1 : 0, (unsigned int)chunk);
 }
 
 int __cdecl bs_vcomp_for_dynamic_next_i8(uint64_t *begin, uint64_t *end)
