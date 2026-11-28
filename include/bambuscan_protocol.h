@@ -28,6 +28,8 @@ enum BsCommandType {
     BS_CMD_REGISTER_MODULE       = 20,
     BS_CMD_UNREGISTER_MODULE     = 21,
     BS_CMD_MEMCPY_TO_SYMBOL      = 22,
+    BS_CMD_PRECOMPILE_MODULE      = 23,
+    BS_CMD_FINISH_PRECOMPILE      = 24,
     BS_CMD_STREAM_CREATE         = 30,
     BS_CMD_STREAM_DESTROY        = 31,
     BS_CMD_STREAM_SYNC           = 32,

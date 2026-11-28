@@ -72,7 +72,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        statusItem?.length = NSStatusItem.variableLength
+        statusItem?.button?.title = "Preparing CUDA shaders…"
         DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                DispatchQueue.main.async {
+                    self.statusItem?.button?.title = ""
+                    self.statusItem?.length = NSStatusItem.squareLength
+                }
+            }
             do {
                 try WineManager.shared.launchBambuScan { exitCode in
                     DispatchQueue.main.async {

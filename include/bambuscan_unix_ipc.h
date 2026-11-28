@@ -138,6 +138,8 @@ static inline int bs_ipc_connect_socket(const char *sock_path) {
 }
 
 static inline void bs_ipc_try_spawn_engine(const char *sock_path) {
+    const char *req_pre = getenv("BAMBUSCAN_REQUIRE_PRECOMPILED");
+    if (req_pre && req_pre[0] && strcmp(req_pre, "0") != 0) return;
     const char *bin = getenv("BAMBUSCAN_ENGINE_BIN");
     char candidate[1024];
     if (!bin || !bin[0]) {

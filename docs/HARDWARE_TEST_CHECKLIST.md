@@ -54,9 +54,11 @@ What `NSISExtractor` does:
 
 The runtime cache key hashes PTX bytes, the Metal GPU device name, and cache salt **`bs-ptx2msl-v8`** (`native/metal-runtime/bs_metal_runtime.mm`).
 
-### Pre-Compile All Kernels Before First GUI Launch
+### Check Shader Preparation at GUI Startup
 
-After importing the installer, run `bambuscan-ptx-compile` directly so the cold compilation finishes cleanly with visible progress before launching the GUI:
+After importing the installer, launch the app and follow `Logs/prewarm.log`. The engine creates and retains all CUDA-to-Metal pipelines before the launcher starts Wine. Startup fails if a pipeline cannot be prepared. During the session, the engine rejects any CUDA module missing from preparation.
+
+To benchmark compilation and populate the persistent Metal archive cache separately, run:
 
 ```bash
 "./dist/Bambu Scan.app/Contents/MacOS/bambuscan-ptx-compile" \
@@ -69,8 +71,7 @@ After importing the installer, run `bambuscan-ptx-compile` directly so the cold 
 Per `docs/PTX_COMPILATION_REPORT.md` (measured on `Apple M5 Max`; expect comparable ~7-minute cold compile on M4):
 - **46** canonical PTX modules / **411** `.entry` kernels (plus **16** `.func` device helpers and **5** kernels spilling static `.shared` >32,768 B to Unified Memory `[[buffer(4)]]`).
 - **Cold compilation**: ~**7 minutes** (`3661.83 ms` `ptx2msl` + `430032.61 ms` Metal LLVM compile in `PTX_COMPILATION_REPORT.md`, dominated by `DeepFusion/mod_0004_sm89.ptx` at ~362.5 s and `DeepFusion/mod_0005_sm89.ptx` at ~55.8 s).
-- **Warm reload**: **< 1 second** (`263.36 ms` total across all `MTLBinaryArchive` reloads).
-- Note: `WineManager.prewarmShaderCacheIfNeeded()` also invokes `bambuscan-ptx-compile` automatically if `Cache/Metal/` has no `.binarchive` or `.metallib` on launch (logging to `Logs/prewarm.log`), so pre-warming via CLI first prevents a ~7-minute wait behind the GUI startup path.
+- **Warm reload in the same process**: **< 1 second** (`263.36 ms` total across all `MTLBinaryArchive` reloads). A new engine process can still spend time preparing Metal libraries from source before opening the UI.
 
 ---
 
