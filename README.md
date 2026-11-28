@@ -83,7 +83,7 @@ Run `--headless-smoke` first. Logs are in `~/Library/Application Support/BambuSc
 | --- | --- |
 | macOS says **Bambu Scan** is damaged or can't be opened | Run `xattr -dr com.apple.quarantine "/Applications/Bambu Scan.app"`. |
 | Rosetta 2 is missing | Click **Install Rosetta 2...** in the setup window, or run `softwareupdate --install-rosetta --agree-to-license`. |
-| First launch takes a few minutes | CUDA kernels are compiled to Metal once and cached. Later launches start in under a second. |
+| Menu bar shows **Preparing CUDA shaders…** | The wrapper compiles CUDA shaders for Metal before opening the scan UI. With an empty cache this can take more than 10 minutes. Follow `Logs/prewarm.log` for progress. |
 | Wi-Fi scan shows no networks or blank SSIDs | Enable **Location Services** for **Bambu Scan** in **System Settings → Privacy & Security → Location Services**. |
 | Internet drops while connected to the scanner | Expected: Wi-Fi is joined to the scanner's hotspot. Use wired Ethernet if you need both. |
 | Shader errors after a macOS update | Click **Clear Metal Shader Cache** in the menu bar and relaunch. |

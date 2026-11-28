@@ -326,34 +326,30 @@ final class WineManager: @unchecked Sendable {
         }
     }
 
-    /// Pre-warms Metal shader cache if `bambuscan-ptx-compile` is present and cache has no `.binarchive` yet.
-    func prewarmShaderCacheIfNeeded() {
-        guard let compilerURL = paths.bundledPtxCompileURL() else { return }
-        let fm = FileManager.default
-        let existing = (try? fm.contentsOfDirectory(atPath: paths.metalCacheDir.path)) ?? []
-        if existing.filter({ $0.hasSuffix(".binarchive") || $0.hasSuffix(".metallib") }).count >= 30 {
-            return
+    /// Prepares live Metal pipelines in the engine that will serve Wine.
+    private func precompileShaders() throws {
+        guard let compilerURL = paths.bundledPtxCompileURL() else {
+            throw WineManagerError.launchFailed("The bundled CUDA shader compiler is missing.")
         }
-        guard paths.isAppInstalled else { return }
 
         let logURL = paths.logsDir.appendingPathComponent("prewarm.log")
-        fm.createFile(atPath: logURL.path, contents: nil)
-        guard let logHandle = try? FileHandle(forWritingTo: logURL) else { return }
+        FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        let logHandle = try FileHandle(forWritingTo: logURL)
         defer { try? logHandle.close() }
+        try logHandle.truncate(atOffset: 0)
 
         let proc = Process()
         proc.executableURL = compilerURL
         proc.arguments = [
             "--app-dir", paths.extractedAppDir.path,
-            "--cache-dir", paths.metalCacheDir.path,
+            "--engine-socket", paths.engineSocketPath,
         ]
         proc.standardOutput = logHandle
         proc.standardError = logHandle
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-        } catch {
-            // Non-fatal pre-warm fallback; JIT compiler handles runtime PTX modules cleanly.
+        try proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            throw WineManagerError.launchFailed("CUDA shader preparation failed. See \(logURL.path) and engine.log.")
         }
     }
 
@@ -399,7 +395,7 @@ final class WineManager: @unchecked Sendable {
         try syncFiles(["opengl32.dll", "libgallium_wgl.dll"], from: mesaDir, to: paths.extractedAppDir)
     }
 
-    /// Starts engine, prepares Wine prefix & hygiene, pre-warms cache, and launches `Bambu Scan.exe`.
+    /// Prepares CUDA shaders, then starts `Bambu Scan.exe` under Wine.
     func launchBambuScan(onTermination: @escaping @Sendable (Int32) -> Void) throws {
         guard paths.isAppInstalled else {
             throw WineManagerError.appNotInstalled(paths.bambuScanExe.path)
@@ -409,10 +405,10 @@ final class WineManager: @unchecked Sendable {
         }
 
         try startEngineIfNeeded()
+        try precompileShaders()
         try startWlanServerIfNeeded()
         try preparePrefix()
         try installBundledMesa()
-        prewarmShaderCacheIfNeeded()
 
         let wineLogURL = paths.logsDir.appendingPathComponent("wine.log")
         FileManager.default.createFile(atPath: wineLogURL.path, contents: nil)
@@ -424,6 +420,7 @@ final class WineManager: @unchecked Sendable {
         proc.arguments = ["C:\\BambuScan\\Bambu Scan.exe"]
         var env = buildWineEnvironment()
         env["GALLIUM_DRIVER"] = "llvmpipe"
+        env["BAMBUSCAN_REQUIRE_PRECOMPILED"] = "1"
         proc.environment = env
         proc.currentDirectoryURL = paths.extractedAppDir
         proc.standardOutput = logHandle
