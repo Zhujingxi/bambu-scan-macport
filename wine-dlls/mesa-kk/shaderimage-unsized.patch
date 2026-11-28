@@ -1,0 +1,30 @@
+--- a/src/mesa/main/shaderimage.c
++++ b/src/mesa/main/shaderimage.c
+@@ -564,6 +564,27 @@
+          return GL_FALSE;
+ 
+       tex_format = _mesa_get_shader_image_format(img->InternalFormat);
++      if (!tex_format) {
++         /* Some Windows apps (including Bambu Scan's RGB2YUVConverter) create
++          * FBO color textures with unsized internal formats like GL_RGBA or
++          * GL_RGB and bind them as rgba8ui on a compute shader image unit.
++          * NVIDIA accepts this because the backing texture is 32-bit RGBA8/RGBX8. */
++         switch (img->InternalFormat) {
++         case GL_RGBA:
++         case GL_RGB:
++            if (_mesa_get_format_bytes(img->TexFormat) == 4)
++               tex_format = MESA_FORMAT_RGBA_UNORM8;
++            break;
++         case GL_RG:
++            if (_mesa_get_format_bytes(img->TexFormat) == 2)
++               tex_format = MESA_FORMAT_RG_UNORM8;
++            break;
++         case GL_RED:
++            if (_mesa_get_format_bytes(img->TexFormat) == 1)
++               tex_format = MESA_FORMAT_R_UNORM8;
++            break;
++         }
++      }
+    }
+ 
+    if (!tex_format)

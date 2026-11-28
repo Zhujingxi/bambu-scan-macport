@@ -14,21 +14,40 @@ typedef int (__cdecl *for_next8_t)(unsigned long long *, unsigned long long *);
 
 typedef void (__cdecl *fork_t)(int, int, void *, ...);
 
+static for_init_t init32;
+static for_next_t next32;
 static for_init8_t init8;
 static for_next8_t next8;
 static int inner_ok;
+
+enum { MT_N = 4096 };
+static LONG mt_hits[MT_N];
+
+/* Mirrors MSVC's codegen for #pragma omp for schedule(dynamic) (chunksize=1, flags=0x62):
+ * MSVC omits the inner begin..end loop and only runs iteration `begin`. */
+static void __cdecl mt_dyn1_region(void)
+{
+    unsigned b, e;
+    init32(0x62, 0, MT_N - 1, 1, 1);
+    while (next32(&b, &e)) {
+        if (b < MT_N && b == e) InterlockedIncrement(&mt_hits[b]);
+    }
+}
 
 /* Runs one 64-bit loop; returns 1 if the chunks tile [first..last] exactly, in order. */
 static int check8(const char *name, unsigned flags, unsigned long long first, unsigned long long last,
                   long long step, unsigned long long chunk)
 {
     int up = (flags & 0x40) != 0;
+    int is_dyn = (flags & 0x0f) == 2;
     unsigned long long b, e, expect = first, n = 0, want = 1 + (up ? last - first : first - last) / step;
     int ok = 1;
     init8(flags, first, last, step, chunk);
     while (next8(&b, &e)) {
+        unsigned long long cnt = 1 + (up ? e - b : b - e) / step;
         if (b != expect) ok = 0;
-        n += 1 + (up ? e - b : b - e) / step;
+        if (is_dyn && want <= 0xffffffffULL && chunk > 0 && cnt > chunk) ok = 0;
+        n += cnt;
         expect = up ? e + step : e - step;
     }
     ok &= n == want;
@@ -36,22 +55,57 @@ static int check8(const char *name, unsigned flags, unsigned long long first, un
     return ok;
 }
 
-static int check8(const char *, unsigned, unsigned long long, unsigned long long, long long, unsigned long long);
 static void __cdecl inner_region(void) { inner_ok = check8("nested inner", 0x42, 0, 49, 1, 5); }
 
 int main(void) {
     HMODULE m = LoadLibraryA("vcomp140.dll");
     if (!m) { printf("vcomp140.dll not loadable\n"); return 2; }
-    for_init_t init = (for_init_t)(void *)GetProcAddress(m, "_vcomp_for_dynamic_init");
-    for_next_t next = (for_next_t)(void *)GetProcAddress(m, "_vcomp_for_dynamic_next");
+    init32 = (for_init_t)(void *)GetProcAddress(m, "_vcomp_for_dynamic_init");
+    next32 = (for_next_t)(void *)GetProcAddress(m, "_vcomp_for_dynamic_next");
+    fork_t fork = (fork_t)(void *)GetProcAddress(m, "_vcomp_fork");
     static const unsigned flags[] = {0x42, 0x62, 0x41, 0x61, 0x43, 0x63};
     int bad = 0;
     for (unsigned i = 0; i < sizeof flags / sizeof flags[0]; i++) {
-        unsigned b, e, n = 0;
-        init(flags[i], 0, 99, 1, 4);   /* for (i = 0; i <= 99; i++), chunk 4 */
-        while (next(&b, &e)) n += e - b + 1;
-        printf("flags 0x%02x: %u/100 iterations%s\n", flags[i], n, n == 100 ? "" : "  <-- WRONG");
-        bad |= n != 100;
+        unsigned b, e, n = 0, max_chunk = 0;
+        int is_dyn = (flags[i] & 0x0f) == 2;
+        init32(flags[i], 0, 99, 1, 4);   /* for (i = 0; i <= 99; i++), chunk 4 */
+        while (next32(&b, &e)) {
+            unsigned cnt = e - b + 1;
+            if (cnt > max_chunk) max_chunk = cnt;
+            n += cnt;
+        }
+        int ok = (n == 100) && (!is_dyn || max_chunk <= 4);
+        printf("flags 0x%02x (chunk 4): %u/100 max_chunk=%u%s\n", flags[i], n, max_chunk,
+               ok ? "" : "  <-- WRONG");
+        bad |= !ok;
+    }
+    /* Regression test for Mesh.dll+0x532ce9 / stitch_glide.dll+0xe279a:
+     * dynamic chunksize=1 MUST hand out single iterations (b == e) for both 0x62 (up) and 0x22 (down). */
+    {
+        unsigned b, e, calls = 0;
+        int ok = 1;
+        init32(0x62, 0, 99, 1, 1);
+        while (next32(&b, &e)) { if (b != e || b != calls) ok = 0; calls++; }
+        ok &= calls == 100;
+        printf("flags 0x62 (chunk 1 up): %u/100 calls%s\n", calls, ok ? "" : "  <-- WRONG");
+        bad |= !ok;
+    }
+    {
+        unsigned b, e, calls = 0;
+        int ok = 1;
+        init32(0x22, 99, 0, 1, 1);
+        while (next32(&b, &e)) { if (b != e || b != 99 - calls) ok = 0; calls++; }
+        ok &= calls == 100;
+        printf("flags 0x22 (chunk 1 down): %u/100 calls%s\n", calls, ok ? "" : "  <-- WRONG");
+        bad |= !ok;
+    }
+    {
+        fork(1, 0, (void *)mt_dyn1_region);
+        unsigned exact = 0;
+        for (unsigned i = 0; i < MT_N; i++) if (mt_hits[i] == 1) exact++;
+        int ok = exact == MT_N;
+        printf("mt flags 0x62 (chunk 1): %u/%u exact-once%s\n", exact, MT_N, ok ? "" : "  <-- WRONG");
+        bad |= !ok;
     }
     init8 = (for_init8_t)(void *)GetProcAddress(m, "_vcomp_for_dynamic_init_i8");
     next8 = (for_next8_t)(void *)GetProcAddress(m, "_vcomp_for_dynamic_next_i8");
@@ -60,11 +114,11 @@ int main(void) {
         sprintf(name, "flags 0x%02x", flags[i]);
         bad |= !check8(name, flags[i], 0, 99, 1, 4);
     }
+    bad |= !check8("flags 0x62 chunk 1", 0x62, 0, 99, 1, 1);
     bad |= !check8("decrement step 3", 0x02, 300, 0, 3, 7);
     bad |= !check8("above 2^32", 0x42, 5, 5ull << 33, 1, 1ull << 28);
     bad |= !check8("empty", 0x42, 10, 9, 1, 4);
     {   /* a nested parallel region (as compiled code emits it) runs a loop between two outer chunks */
-        fork_t fork = (fork_t)(void *)GetProcAddress(m, "_vcomp_fork");
         unsigned long long b, e, n = 0;
         init8(0x42, 0, 99, 1, 10);
         next8(&b, &e); n += e - b + 1;

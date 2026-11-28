@@ -1,0 +1,16 @@
+LIBRARY nvml.dll
+EXPORTS
+    nvmlInit
+    nvmlInit_v2
+    nvmlInitWithFlags
+    nvmlShutdown
+    nvmlSystemGetDriverVersion
+    nvmlSystemGetCudaDriverVersion
+    nvmlSystemGetCudaDriverVersion_v2
+    nvmlDeviceGetCount
+    nvmlDeviceGetCount_v2
+    nvmlDeviceGetHandleByIndex
+    nvmlDeviceGetHandleByIndex_v2
+    nvmlDeviceGetName
+    nvmlDeviceGetMemoryInfo
+    nvmlErrorString

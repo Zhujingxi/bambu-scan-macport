@@ -60,7 +60,7 @@ EXPORTS
     _vcomp_copyprivate_receive = vcomp._vcomp_copyprivate_receive
     _vcomp_enter_critsect = vcomp._vcomp_enter_critsect
     _vcomp_flush = vcomp._vcomp_flush
-    _vcomp_for_dynamic_init = vcomp._vcomp_for_dynamic_init
+    _vcomp_for_dynamic_init = bs_vcomp_for_dynamic_init
     _vcomp_for_dynamic_init_i8 = bs_vcomp_for_dynamic_init_i8
     _vcomp_for_dynamic_next = vcomp._vcomp_for_dynamic_next
     _vcomp_for_dynamic_next_i8 = bs_vcomp_for_dynamic_next_i8
