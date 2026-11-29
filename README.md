@@ -10,7 +10,7 @@ The wrapper's source and distribution contain the macOS launcher and compatibili
 
 ## What works
 
-Tested with Bambu Scan `01.00.00.50` on Apple Silicon (macOS 14+).
+Tested with Bambu Scan `01.00.00.50` on Apple Silicon running macOS 26.6.2.
 
 | Feature | Status |
 | --- | --- |
@@ -25,10 +25,10 @@ Tested with Bambu Scan `01.00.00.50` on Apple Silicon (macOS 14+).
 
 ## Requirements
 
-- Apple Silicon Mac (`arm64`) with macOS 14.0 (Sonoma) or later (macOS 26+ for GPU 3D viewport via KosmicKrisp)
+- Apple Silicon Mac (`arm64`). The native helpers in the tested package target **macOS 26.0**. Compatibility with macOS 14 and 15 is unverified.
 - **Rosetta 2** (the setup window can install it for you)
 - **Location Services** and **Local Network** access for Wi-Fi scanning
-- About 4 GB of free disk space
+- **At least 8 GB of free disk space** for the build and install, plus space for scan projects. The build outputs, installed app, Windows installer, fresh Wine prefix, and shader cache totaled **6.3 GB**, excluding build prerequisites.
 
 ## Install
 
@@ -37,8 +37,11 @@ Tested with Bambu Scan `01.00.00.50` on Apple Silicon (macOS 14+).
    ```bash
    xattr -dr com.apple.quarantine "/Applications/Bambu Scan (macport).app"
    ```
-3. Open **Bambu Scan (macport)**. On first launch, the setup wizard links to Bambu Lab's download page for `Bambu_Scan_01.00.00.50_public_win64.exe`; download it in your browser, then click **Choose Local Installer (.exe)...** to select and import it.
-4. Allow **Location** and **Local Network** access when macOS asks (for Wi-Fi), then connect to the scanner over USB or Wi-Fi.
+3. Open **Bambu Scan (macport)**. Use the setup wizard's link to download `Bambu_Scan_01.00.00.50_public_win64.exe` in your browser, then click **Choose Local Installer (.exe)...** to import it. The download page returned a Cloudflare challenge to `curl` during testing. If you already have the exact installer, you can [import it from the command line](#import-an-installer-from-the-command-line) with SHA-256 verification.
+4. Wait for initial CUDA shader precompilation. With an empty cache, the first launch took about **6 minutes** on an Apple M5 Max, including just over **5 minutes** for 46 shader modules. `~/Library/Application Support/BambuScan/Logs/prewarm.log` can go several minutes between updates. Later launches reuse the cache.
+5. Allow **Location** and **Local Network** access when macOS asks (for Wi-Fi), then connect to the scanner over USB or Wi-Fi.
+
+In the macOS 26.6.2 install test, the app opened and the S1 connected over USB after one automatic retry. The test used the CLI importer. Browser download, the GUI file picker, Wi-Fi, and live scanning remain unverified in this run.
 
 Exports saved to `D:\` appear in `~/Library/Application Support/BambuScan/SharedExports/`. Files explicitly saved to `E:\` appear in `~/Library/Application Support/BambuScan/UserFiles/Documents/`. To find projects created from **My project**, also check `~/Library/Application Support/BambuScan/WinePrefix/drive_c/users/<username>/Documents/BambuScan/Projects/`. Each project has a `project.bspr` and companion scan data. Back up its entire directory.
 
@@ -95,7 +98,9 @@ Run `--headless-smoke` first. Logs are in `~/Library/Application Support/BambuSc
 
 ## Build from source
 
-You need an Apple Silicon Mac (macOS 14+) with Xcode Command Line Tools, [Rust](https://rustup.rs/), `mingw-w64` (`brew install mingw-w64`), `python3`, and Wine Stable at `/Applications/Wine Stable.app` (or set `BAMBUSCAN_WINE_SRC` to the Wine runtime directory). The GPU OpenGL build ([`wine-dlls/mesa-kk`](wine-dlls/mesa-kk/Makefile)) also needs [`uv`](https://docs.astral.sh/uv/), `bison` 3 and, for Mesa's build-time compilers, `brew install bison llvm spirv-llvm-translator libclc spirv-tools pkgconf`.
+A full DMG build requires an Apple Silicon Mac with Xcode Command Line Tools and a **macOS 26 or newer SDK** for the Metal 4 APIs used by [`wine-dlls/mesa-kk`](wine-dlls/mesa-kk/Makefile). The build includes KosmicKrisp even if you plan to use the Mesa `llvmpipe` CPU fallback at runtime. You also need [Rust](https://rustup.rs/), `mingw-w64` (`brew install mingw-w64`), `python3`, and Wine Stable at `/Applications/Wine Stable.app`. To use Wine from another location, set `BAMBUSCAN_WINE_SRC` to the Wine runtime directory. The GPU OpenGL build also needs [`uv`](https://docs.astral.sh/uv/), `bison` 3, and Mesa's build-time dependencies (`brew install bison llvm spirv-llvm-translator libclc spirv-tools pkgconf`).
+
+Check your active SDK with `xcrun --sdk macosx --show-sdk-version`. A clean build using the standalone Command Line Tools with SDK `26.4.1` passed the DMG audit and headless smoke test. For that DMG, `vtool -show-build` reported a minimum of macOS `14.0` for `BambuScanLauncher` and `26.0` for `bambuscan-engine` and `bambuscan-ptx-compile`.
 
 ```bash
 # Build all components and package dist/BambuScan-0.1.0-arm64.dmg
@@ -110,6 +115,8 @@ cargo test
 "./dist/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher" --headless-smoke
 python3 tests/launcher_test.py "./dist/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher"
 ```
+
+The DMG audit (`verify_clean_dist.sh`), `--headless-smoke`, launcher regression suite (`tests/launcher_test.py`), and USB probe passed on an Apple M5 Max running macOS 26.6.2 with existing build dependencies, Rosetta 2, and cached Wine 11.0.
 
 ## What this repo does
 
