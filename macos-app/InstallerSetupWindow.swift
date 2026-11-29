@@ -4,7 +4,7 @@ import Foundation
 import UniformTypeIdentifiers
 
 @MainActor
-final class InstallerSetupWindowController: NSWindowController, URLSessionDownloadDelegate {
+final class InstallerSetupWindowController: NSWindowController {
     private static let officialDownloadPageURL = URL(string: "https://bambulab.com/en/download/bambu-scan")!
     private nonisolated static let installerFileName = "Bambu_Scan_01.00.00.50_public_win64.exe"
 
@@ -17,15 +17,14 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
     private let locationValueLabel = NSTextField(labelWithString: "")
     private let locationActionButton = NSButton(title: "Grant...", target: nil, action: nil)
     private let shaValueLabel = NSTextField(labelWithString: "Waiting for Bambu Scan Windows installer (.exe)")
-    private let statusLabel = NSTextField(labelWithString: "Select or download the official Windows installer to import Bambu Scan cleanly without executing Windows drivers.")
+    private let statusLabel = NSTextField(
+        wrappingLabelWithString: "Download the official Windows installer (\(installerFileName)) from Bambu Lab, then click 'Choose Local Installer (.exe)...' to import it cleanly without executing Windows drivers."
+    )
     private let progressBar = NSProgressIndicator()
 
-    private let downloadButton = NSButton(title: "Download Official Bambu Scan Installer...", target: nil, action: nil)
+    private let openDownloadPageButton = NSButton(title: "Open Bambu Lab Download Page...", target: nil, action: nil)
     private let chooseLocalButton = NSButton(title: "Choose Local Installer (.exe)...", target: nil, action: nil)
 
-    private var downloadSession: URLSession?
-    private var downloadTask: URLSessionDownloadTask?
-    private var downloadsWatchTimer: Timer?
     private var locationAuthObserver: NSObjectProtocol?
     private var isBusy = false
 
@@ -46,7 +45,6 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
         buildUI()
         observeLocationAuthorization()
         refreshPreflightStatus()
-        checkDownloadsFolderForExistingInstaller()
     }
 
     @available(*, unavailable)
@@ -55,8 +53,6 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
     }
 
     deinit {
-        downloadsWatchTimer?.invalidate()
-        downloadTask?.cancel()
         if let locationAuthObserver {
             NotificationCenter.default.removeObserver(locationAuthObserver)
         }
@@ -203,16 +199,16 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
         buttonRow.spacing = 12
         buttonRow.alignment = .centerY
 
-        downloadButton.target = self
-        downloadButton.action = #selector(onDownloadClicked)
-        downloadButton.bezelStyle = .rounded
-        downloadButton.keyEquivalent = "\r"
+        openDownloadPageButton.target = self
+        openDownloadPageButton.action = #selector(onOpenDownloadPageClicked)
+        openDownloadPageButton.bezelStyle = .rounded
 
         chooseLocalButton.target = self
         chooseLocalButton.action = #selector(onChooseLocalClicked)
         chooseLocalButton.bezelStyle = .rounded
+        chooseLocalButton.keyEquivalent = "\r"
 
-        buttonRow.addArrangedSubview(downloadButton)
+        buttonRow.addArrangedSubview(openDownloadPageButton)
         buttonRow.addArrangedSubview(chooseLocalButton)
         rootStack.addArrangedSubview(buttonRow)
 
@@ -264,39 +260,6 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
         }
     }
 
-    private func checkDownloadsFolderForExistingInstaller() {
-        guard let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else { return }
-        let candidate = downloadsDir.appendingPathComponent(Self.installerFileName)
-        guard FileManager.default.fileExists(atPath: candidate.path) else { return }
-
-        statusLabel.stringValue = "Found \(Self.installerFileName) in ~/Downloads. Click 'Choose Local Installer (.exe)...' or wait for SHA-256 check..."
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let sha = try? NSISExtractor.sha256File(at: candidate)
-            DispatchQueue.main.async {
-                guard let self, !self.isBusy else { return }
-                if sha == NSISExtractor.expectedSHA256 {
-                    self.shaValueLabel.stringValue = "Verified in ~/Downloads (\(Self.shortHash(sha!)))"
-                    self.shaValueLabel.textColor = .systemGreen
-                    self.promptAndImportVerifiedInstaller(at: candidate)
-                }
-            }
-        }
-    }
-
-    private func promptAndImportVerifiedInstaller(at url: URL) {
-        let alert = NSAlert()
-        alert.messageText = "Official Installer Found"
-        alert.informativeText = "Found verified \(url.lastPathComponent) in your Downloads folder (SHA-256 matched). Import it into Bambu Scan now?"
-        alert.addButton(withTitle: "Import & Launch")
-        alert.addButton(withTitle: "Not Now")
-        guard let win = window else { return }
-        alert.beginSheetModal(for: win) { [weak self] resp in
-            if resp == .alertFirstButtonReturn {
-                self?.importInstaller(at: url, verifySHA256: true)
-            }
-        }
-    }
-
     @objc private func onLocationActionClicked() {
         LocationPermissionController.shared.requestOrOpenSettings()
     }
@@ -339,196 +302,10 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
         )
     }
 
-    @objc private func onDownloadClicked() {
+    @objc private func onOpenDownloadPageClicked() {
         guard !isBusy else { return }
-
-        if let envURLStr = ProcessInfo.processInfo.environment["BAMBUSCAN_INSTALLER_URL"],
-           let directURL = URL(string: envURLStr),
-           directURL.scheme == "https" || directURL.scheme == "http" {
-            startDirectDownload(from: directURL)
-            return
-        }
-
-        if let savedURLStr = UserDefaults.standard.string(forKey: "BambuScanOfficialInstallerURL"),
-           let directURL = URL(string: savedURLStr),
-           directURL.scheme == "https" || directURL.scheme == "http" {
-            startDirectDownload(from: directURL)
-            return
-        }
-
-        setBusy(true, message: "Resolving official Bambu Scan installer download URL...")
-        progressBar.isHidden = false
-        progressBar.isIndeterminate = true
-        progressBar.startAnimation(nil)
-
-        var req = URLRequest(url: Self.officialDownloadPageURL, timeoutInterval: 15.0)
-        req.setValue("Mozilla/5.0 (Macintosh; Apple Silicon Mac OS X 14_0)", forHTTPHeaderField: "User-Agent")
-
-        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.progressBar.stopAnimation(nil)
-                self.progressBar.isIndeterminate = false
-
-                if error == nil,
-                   let http = response as? HTTPURLResponse,
-                   (200..<300).contains(http.statusCode),
-                   let data,
-                   let html = String(data: data, encoding: .utf8),
-                   let resolvedExeURL = self.extractInstallerURL(fromHTML: html) {
-                    self.startDirectDownload(from: resolvedExeURL)
-                } else {
-                    // Browser click-through needed on Bambu Lab download page
-                    self.progressBar.isHidden = true
-                    self.setBusy(false)
-                    self.openBrowserAndWatchDownloads()
-                }
-            }
-        }.resume()
-    }
-
-    private func extractInstallerURL(fromHTML html: String) -> URL? {
-        let pattern = #"https://[^"'\s<>]*Bambu_Scan[^"'\s<>]*\.exe"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return nil
-        }
-        let range = NSRange(html.startIndex..<html.endIndex, in: html)
-        guard let match = regex.firstMatch(in: html, options: [], range: range),
-              let swiftRange = Range(match.range, in: html) else {
-            return nil
-        }
-        return URL(string: String(html[swiftRange]))
-    }
-
-    private func startDirectDownload(from url: URL) {
-        setBusy(true, message: "Downloading \(url.lastPathComponent)...")
-        progressBar.isHidden = false
-        progressBar.isIndeterminate = false
-        progressBar.doubleValue = 0.0
-        shaValueLabel.stringValue = "Downloading..."
-        shaValueLabel.textColor = .secondaryLabelColor
-
-        let config = URLSessionConfiguration.default
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
-        downloadSession = session
-        let task = session.downloadTask(with: url)
-        downloadTask = task
-        task.resume()
-    }
-
-    private func openBrowserAndWatchDownloads() {
         NSWorkspace.shared.open(Self.officialDownloadPageURL)
-        shaValueLabel.stringValue = "Watching ~/Downloads for Bambu_Scan_*.exe..."
-        shaValueLabel.textColor = .systemBlue
-        statusLabel.stringValue = "Opened Bambu Lab's download page in your browser. Once Bambu_Scan_*.exe finishes downloading into ~/Downloads, it will be verified and imported automatically."
-
-        downloadsWatchTimer?.invalidate()
-        let startDate = Date().addingTimeInterval(-30)
-        downloadsWatchTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] timer in
-            Task { @MainActor in
-                guard let self else {
-                    timer.invalidate()
-                    return
-                }
-                if let found = self.scanDownloadsForCompletedInstaller(newerThan: startDate) {
-                    timer.invalidate()
-                    self.downloadsWatchTimer = nil
-                    self.handleLocalInstallerSelection(found)
-                }
-            }
-        }
-    }
-
-    private func scanDownloadsForCompletedInstaller(newerThan cutoff: Date) -> URL? {
-        let fm = FileManager.default
-        guard let downloadsDir = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first,
-              let entries = try? fm.contentsOfDirectory(
-                at: downloadsDir,
-                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
-              ) else {
-            return nil
-        }
-
-        for entry in entries {
-            let name = entry.lastPathComponent
-            guard name.hasPrefix("Bambu_Scan_"), name.hasSuffix(".exe") else { continue }
-            // Skip in-progress browser downloads (Safari .download bundle, Chrome .crdownload, Firefox .part)
-            let crdownload = downloadsDir.appendingPathComponent(name + ".crdownload")
-            let part = downloadsDir.appendingPathComponent(name + ".part")
-            if fm.fileExists(atPath: crdownload.path) || fm.fileExists(atPath: part.path) {
-                continue
-            }
-            let values = try? entry.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            guard let size = values?.fileSize, size > 100 * 1024 * 1024,
-                  let mod = values?.contentModificationDate, mod >= cutoff else {
-                continue
-            }
-            return entry
-        }
-        return nil
-    }
-
-    // MARK: - URLSessionDownloadDelegate
-
-    nonisolated func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite: Int64
-    ) {
-        Task { @MainActor in
-            if totalBytesExpectedToWrite > 0 {
-                let frac = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
-                self.progressBar.isIndeterminate = false
-                self.progressBar.doubleValue = frac
-                let mbDone = Double(totalBytesWritten) / (1024.0 * 1024.0)
-                let mbTotal = Double(totalBytesExpectedToWrite) / (1024.0 * 1024.0)
-                self.statusLabel.stringValue = String(format: "Downloading installer: %.1f / %.1f MiB", mbDone, mbTotal)
-            } else {
-                self.progressBar.isIndeterminate = true
-                let mbDone = Double(totalBytesWritten) / (1024.0 * 1024.0)
-                self.statusLabel.stringValue = String(format: "Downloading installer: %.1f MiB", mbDone)
-            }
-        }
-    }
-
-    nonisolated func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didFinishDownloadingTo location: URL
-    ) {
-        let paths = AppPaths.shared
-        do {
-            try paths.ensureBaseDirectories()
-            let stagedURL = paths.downloadsStagingDir.appendingPathComponent(Self.installerFileName)
-            if FileManager.default.fileExists(atPath: stagedURL.path) {
-                try FileManager.default.removeItem(at: stagedURL)
-            }
-            try FileManager.default.moveItem(at: location, to: stagedURL)
-            Task { @MainActor in
-                self.handleLocalInstallerSelection(stagedURL, deleteAfterImport: true)
-            }
-        } catch {
-            Task { @MainActor in
-                self.setBusy(false, message: "Download staging failed: \(error.localizedDescription)")
-                self.progressBar.isHidden = true
-            }
-        }
-    }
-
-    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error else { return }
-        Task { @MainActor in
-            self.progressBar.stopAnimation(nil)
-            self.progressBar.isHidden = true
-            self.setBusy(false)
-            self.shaValueLabel.stringValue = "Direct download unavailable; opened browser fallback."
-            self.shaValueLabel.textColor = .systemOrange
-            self.statusLabel.stringValue = "Download error (\(error.localizedDescription)). Opening Bambu Lab download page..."
-            self.openBrowserAndWatchDownloads()
-        }
+        statusLabel.stringValue = "Opened Bambu Lab's download page in your browser. Download \(Self.installerFileName), then click 'Choose Local Installer (.exe)...' to select it."
     }
 
     // MARK: - Local Installer Selection & Extraction
@@ -550,10 +327,7 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
         }
     }
 
-    private func handleLocalInstallerSelection(_ url: URL, deleteAfterImport: Bool = false) {
-        downloadsWatchTimer?.invalidate()
-        downloadsWatchTimer = nil
-
+    private func handleLocalInstallerSelection(_ url: URL) {
         setBusy(true, message: "Verifying SHA-256 of \(url.lastPathComponent)...")
         progressBar.isHidden = false
         progressBar.isIndeterminate = false
@@ -573,11 +347,11 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
                     if actual.lowercased() == NSISExtractor.expectedSHA256 {
                         self.shaValueLabel.stringValue = "Verified (\(Self.shortHash(actual)))"
                         self.shaValueLabel.textColor = .systemGreen
-                        self.importInstaller(at: url, verifySHA256: true, deleteSourceAfterImport: deleteAfterImport)
+                        self.importInstaller(at: url, verifySHA256: true)
                     } else {
                         self.shaValueLabel.stringValue = "Mismatch (\(Self.shortHash(actual)))"
                         self.shaValueLabel.textColor = .systemOrange
-                        self.confirmUnverifiedInstaller(url: url, actualHash: actual, deleteSourceAfterImport: deleteAfterImport)
+                        self.confirmUnverifiedInstaller(url: url, actualHash: actual)
                     }
                 }
             } catch {
@@ -589,7 +363,7 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
         }
     }
 
-    private func confirmUnverifiedInstaller(url: URL, actualHash: String, deleteSourceAfterImport: Bool) {
+    private func confirmUnverifiedInstaller(url: URL, actualHash: String) {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Installer SHA-256 Does Not Match Tested Version"
@@ -611,18 +385,15 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
         alert.beginSheetModal(for: win) { [weak self] resp in
             guard let self else { return }
             if resp == .alertFirstButtonReturn {
-                self.importInstaller(at: url, verifySHA256: false, deleteSourceAfterImport: deleteSourceAfterImport)
+                self.importInstaller(at: url, verifySHA256: false)
             } else {
-                if deleteSourceAfterImport {
-                    try? FileManager.default.removeItem(at: url)
-                }
                 self.progressBar.isHidden = true
                 self.setBusy(false, message: "Import canceled due to SHA-256 mismatch.")
             }
         }
     }
 
-    private func importInstaller(at url: URL, verifySHA256: Bool, deleteSourceAfterImport: Bool = false) {
+    private func importInstaller(at url: URL, verifySHA256: Bool) {
         setBusy(true, message: "Extracting Bambu Scan application files (skipping Windows drivers)...")
         progressBar.isHidden = false
         progressBar.isIndeterminate = false
@@ -630,11 +401,6 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
 
         let destDir = AppPaths.shared.extractedAppDir
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            defer {
-                if deleteSourceAfterImport {
-                    try? FileManager.default.removeItem(at: url)
-                }
-            }
             do {
                 try AppPaths.shared.ensureBaseDirectories()
                 let result = try NSISExtractor.extractInstaller(
@@ -683,7 +449,7 @@ final class InstallerSetupWindowController: NSWindowController, URLSessionDownlo
 
     private func setBusy(_ busy: Bool, message: String? = nil) {
         isBusy = busy
-        downloadButton.isEnabled = !busy
+        openDownloadPageButton.isEnabled = !busy
         chooseLocalButton.isEnabled = !busy
         installRosettaButton.isEnabled = !busy
         if let message {
