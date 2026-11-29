@@ -23,6 +23,19 @@ int bs_sr_handle_request(
     uint32_t   *out_resp_len
 );
 
+/* Client-scoped variant and disconnect cleanup. */
+int bs_sr_handle_request_for_client(
+    uint64_t    client_id,
+    uint32_t    cmd,
+    const void *req,
+    uint32_t    req_len,
+    uint32_t   *out_status,
+    void      **out_resp,
+    uint32_t   *out_resp_len
+);
+
+void bs_sr_client_disconnect(uint64_t client_id);
+
 #ifdef __cplusplus
 }
 #endif

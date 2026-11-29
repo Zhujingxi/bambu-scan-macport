@@ -171,6 +171,7 @@ const char * CUDARTAPI cudaGetErrorName(int error) {
         case 101: return "cudaErrorInvalidDevice";
         case 400: return "cudaErrorInvalidResourceHandle";
         case 600: return "cudaErrorNotReady";
+        case 712: return "cudaErrorHostMemoryAlreadyRegistered";
         case 719: return "cudaErrorLaunchFailure";
         case 801: return "cudaErrorNotSupported";
         default: return "cudaErrorUnknown";

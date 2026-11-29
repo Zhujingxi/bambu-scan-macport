@@ -23,6 +23,7 @@ extern "C" {
 enum BsCommandType {
     BS_CMD_INIT                  = 1,
     BS_CMD_PING                  = 2,
+    BS_CMD_CLIENT_RESET          = 3,
     BS_CMD_SHM_ALLOC             = 10,
     BS_CMD_SHM_FREE              = 11,
     BS_CMD_REGISTER_MODULE       = 20,
@@ -140,6 +141,11 @@ typedef struct __attribute__((aligned(8))) BsShmAllocResp {
 typedef struct __attribute__((aligned(8))) BsShmFreeReq {
     uint64_t slab_id;
 } BsShmFreeReq;
+
+typedef struct __attribute__((aligned(8))) BsClientResetReq {
+    uint32_t reset_modules; /* 0 = cudaDeviceReset (keep registered modules), 1 = full shutdown */
+    uint32_t reserved;
+} BsClientResetReq;
 
 typedef struct __attribute__((aligned(8))) BsRegisterModuleReq {
     uint64_t module_id;

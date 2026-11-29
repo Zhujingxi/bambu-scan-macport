@@ -24,6 +24,7 @@ enum {
     BS_CUDA_ERROR_INVALID_DEVICE_FUNCTION  = 98,
     BS_CUDA_ERROR_INVALID_RESOURCE_HANDLE  = 400,
     BS_CUDA_ERROR_NOT_READY                = 600,
+    BS_CUDA_ERROR_HOST_ALREADY_REGISTERED  = 712,
     BS_CUDA_ERROR_LAUNCH_FAILED            = 719,
     BS_CUDA_ERROR_NOT_SUPPORTED            = 801,
     BS_CUDA_ERROR_UNKNOWN                  = 999
@@ -98,7 +99,6 @@ typedef struct ModuleRec {
     uint64_t     module_id;
     uint64_t     const_gpu_va;
     uint64_t     const_size_bytes;
-    char        *best_ptx;
     KernelRec   *kernels;
     size_t       kernel_count;
 } ModuleRec;
@@ -606,22 +606,57 @@ static void unmap_slab(SlabInfo *slab) {
     memset(slab, 0, sizeof(*slab));
 }
 
-static int unix_shutdown(void *args) {
-    (void)args;
-    pthread_mutex_lock(&g_lock);
+static void free_module_rec(ModuleRec *mod) {
+    if (!mod) return;
+    for (size_t k = 0; k < mod->kernel_count; ++k) {
+        free(mod->kernels[k].name);
+        free(mod->kernels[k].params);
+    }
+    free(mod->kernels);
+    free(mod);
+}
+
+static void reset_client_state_locked(int reset_modules) {
     flush_all_streams_locked(1);
     reset_arrays_locked();
+    if (g_ipc.fd >= 0) {
+        BsClientResetReq rreq = { reset_modules ? 1u : 0u, 0u };
+        bs_ipc_call(&g_ipc, BS_CMD_CLIENT_RESET, &rreq, sizeof(rreq), NULL, NULL, NULL, NULL);
+    }
     for (size_t i = 0; i < g_slab_count; ++i) {
         SlabInfo *s = &g_slabs[i];
         if (!s->cpu_base) continue;
-        release_engine_slab_locked(s->slab_id);
         unmap_slab(s);
     }
     free(g_slabs); g_slabs = NULL; g_slab_count = g_slab_cap = 0;
     free(g_allocs); g_allocs = NULL; g_alloc_count = g_alloc_cap = 0;
     for (size_t i = 0; i < g_batch_count; ++i) free(g_batches[i].buf);
     free(g_batches); g_batches = NULL; g_batch_count = g_batch_cap = 0;
+    free(g_host_regs); g_host_regs = NULL; g_host_reg_count = g_host_reg_cap = 0;
+    if (reset_modules) {
+        for (size_t i = 0; i < g_mod_count; ++i) {
+            free_module_rec(g_modules[i]);
+        }
+        free(g_modules); g_modules = NULL; g_mod_count = g_mod_cap = 0;
+        free(g_func_map); g_func_map = NULL; g_func_map_count = g_func_map_cap = 0;
+        for (size_t i = 0; i < g_var_count; ++i) {
+            free(g_vars[i].device_name);
+        }
+        free(g_vars); g_vars = NULL; g_var_count = g_var_cap = 0;
+        pthread_mutex_lock(&g_ipc.lock);
+        if (g_ipc.fd >= 0) {
+            close(g_ipc.fd);
+            g_ipc.fd = -1;
+        }
+        pthread_mutex_unlock(&g_ipc.lock);
+    }
     g_initialized = 0;
+}
+
+static int unix_shutdown(void *args) {
+    (void)args;
+    pthread_mutex_lock(&g_lock);
+    reset_client_state_locked(1);
     pthread_mutex_unlock(&g_lock);
     return 0;
 }
@@ -692,6 +727,10 @@ static int alloc_mem_locked(uint64_t size, uint64_t *out_cpu, uint64_t *out_gpu)
     return BS_CUDA_SUCCESS;
 }
 
+static int slab_is_completely_free(const SlabInfo *s) {
+    return s->cpu_base && s->free_count == 1 && s->frees[0].off == 0 && s->frees[0].len == s->size_bytes;
+}
+
 static int free_mem_locked(uint64_t ptr) {
     if (!ptr) return BS_CUDA_SUCCESS;
     int err = flush_all_streams_locked(1);
@@ -703,10 +742,23 @@ static int free_mem_locked(uint64_t ptr) {
                 err = release_engine_slab_locked(s->slab_id);
                 if (err != BS_CUDA_SUCCESS) return err;
                 unmap_slab(s);
+                g_allocs[i] = g_allocs[--g_alloc_count];
             } else {
                 slab_add_free_range(s, g_allocs[i].off, g_allocs[i].size_bytes);
+                g_allocs[i] = g_allocs[--g_alloc_count];
+                if (slab_is_completely_free(s)) {
+                    size_t empty_arenas = 0;
+                    for (size_t k = 0; k < g_slab_count; ++k) {
+                        if (!g_slabs[k].dedicated && slab_is_completely_free(&g_slabs[k])) {
+                            empty_arenas++;
+                        }
+                    }
+                    /* Keep 1 warm arena slab; release surplus empty slabs back to Metal/OS. */
+                    if (empty_arenas > 1 && release_engine_slab_locked(s->slab_id) == BS_CUDA_SUCCESS) {
+                        unmap_slab(s);
+                    }
+                }
             }
-            g_allocs[i] = g_allocs[--g_alloc_count];
             return BS_CUDA_SUCCESS;
         }
     }
@@ -984,7 +1036,6 @@ static int unix_register_fatbin(void *args) {
     mod->module_id = mod_id;
     mod->const_gpu_va = mresp.const_gpu_va;
     mod->const_size_bytes = mresp.const_size_bytes;
-    mod->best_ptx = best_ptx;
     mod->kernel_count = mresp.kernel_count;
     if (mod->kernel_count > 0) {
         mod->kernels = (KernelRec *)calloc(mod->kernel_count, sizeof(KernelRec));
@@ -1012,6 +1063,7 @@ static int unix_register_fatbin(void *args) {
         roff += align_up_u32(ki.name_len, 8);
         parse_kernel_params_from_ptx(best_ptx, kr);
     }
+    free(best_ptx);
     free(resp_raw);
 
     if (g_mod_count == g_mod_cap) {
@@ -1040,13 +1092,17 @@ static int unix_unregister_fatbin(void *args) {
                 if (g_func_map[f]->module_id != mid) g_func_map[w++] = g_func_map[f];
             }
             g_func_map_count = w;
-            free(mod->best_ptx);
-            for (size_t k = 0; k < mod->kernel_count; ++k) {
-                free(mod->kernels[k].name);
-                free(mod->kernels[k].params);
+            /* Remove any registered symbol vars belonging to this module */
+            size_t vw = 0;
+            for (size_t v = 0; v < g_var_count; ++v) {
+                if (g_vars[v].module_id == mid) {
+                    free(g_vars[v].device_name);
+                } else {
+                    g_vars[vw++] = g_vars[v];
+                }
             }
-            free(mod->kernels);
-            free(mod);
+            g_var_count = vw;
+            free_module_rec(mod);
             g_modules[i] = g_modules[--g_mod_count];
             break;
         }
@@ -1111,6 +1167,17 @@ static int unix_register_var(void *args) {
     if (!dname) { a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE; return 0; }
     pthread_mutex_lock(&g_lock);
     uint64_t mod_id = a->fatbin_handle;
+    for (size_t i = 0; i < g_var_count; ++i) {
+        if (g_vars[i].host_var == a->host_var) {
+            free(g_vars[i].device_name);
+            g_vars[i].module_id = mod_id;
+            g_vars[i].device_name = strdup(dname);
+            g_vars[i].size_bytes = a->size_bytes;
+            a->cuda_err = BS_CUDA_SUCCESS;
+            pthread_mutex_unlock(&g_lock);
+            return 0;
+        }
+    }
     if (g_var_count == g_var_cap) {
         size_t nc = g_var_cap ? g_var_cap * 2 : 64;
         g_vars = (VarRec *)realloc(g_vars, nc * sizeof(VarRec));
@@ -1474,7 +1541,11 @@ static int unix_stream_wait_event(void *args) {
 }
 
 static int unix_device_reset(void *args) {
-    return unix_shutdown(args);
+    (void)args;
+    pthread_mutex_lock(&g_lock);
+    reset_client_state_locked(0);
+    pthread_mutex_unlock(&g_lock);
+    return 0;
 }
 
 typedef struct ArrayRec {
@@ -1700,27 +1771,30 @@ static int unix_surface_destroy(void *args) {
 static int unix_host_register(void *args) {
     CudartHostRegArgs *a = (CudartHostRegArgs *)args;
     pthread_mutex_lock(&g_lock);
+    for (size_t i = 0; i < g_host_reg_count; ++i) {
+        if (g_host_regs[i].host_ptr == a->host_ptr) {
+            a->cuda_err = BS_CUDA_ERROR_HOST_ALREADY_REGISTERED;
+            pthread_mutex_unlock(&g_lock);
+            return 0;
+        }
+    }
     /* Expose pinned/registered host memory directly by pairing with a Unified Memory shadow or direct ptr */
-    CudartAllocArgs aa = { a->size_bytes, 0, 0, 0 };
-    pthread_mutex_unlock(&g_lock);
-    unix_alloc(&aa);
-    if (aa.cuda_err == BS_CUDA_SUCCESS) {
-        memcpy((void *)(uintptr_t)aa.ptr, (const void *)(uintptr_t)a->host_ptr, (size_t)a->size_bytes);
-        pthread_mutex_lock(&g_lock);
+    uint64_t cpu_ptr = 0, gva = 0;
+    int err = alloc_mem_locked(a->size_bytes, &cpu_ptr, &gva);
+    if (err == BS_CUDA_SUCCESS) {
+        memcpy((void *)(uintptr_t)cpu_ptr, (const void *)(uintptr_t)a->host_ptr, (size_t)a->size_bytes);
         if (g_host_reg_count == g_host_reg_cap) {
             size_t nc = g_host_reg_cap ? g_host_reg_cap * 2 : 16;
             g_host_regs = (HostRegRec *)realloc(g_host_regs, nc * sizeof(HostRegRec));
             g_host_reg_cap = nc;
         }
-        uint64_t gva = 0;
-        find_slab_by_cpu(aa.ptr, &gva);
         g_host_regs[g_host_reg_count++] = (HostRegRec){ a->host_ptr, a->size_bytes, gva };
-        a->dev_ptr = aa.ptr;
+        a->dev_ptr = cpu_ptr;
         a->cuda_err = BS_CUDA_SUCCESS;
-        pthread_mutex_unlock(&g_lock);
     } else {
-        a->cuda_err = aa.cuda_err;
+        a->cuda_err = err;
     }
+    pthread_mutex_unlock(&g_lock);
     return 0;
 }
 
@@ -1729,6 +1803,12 @@ static int unix_host_unregister(void *args) {
     pthread_mutex_lock(&g_lock);
     for (size_t i = 0; i < g_host_reg_count; ++i) {
         if (g_host_regs[i].host_ptr == a->host_ptr) {
+            int err = flush_all_streams_locked(1);
+            if (err != BS_CUDA_SUCCESS) {
+                a->cuda_err = err;
+                pthread_mutex_unlock(&g_lock);
+                return 0;
+            }
             uint64_t dev_cpu = ptr_to_cpu_ptr(g_host_regs[i].dev_ptr, NULL);
             memcpy((void *)(uintptr_t)g_host_regs[i].host_ptr, (const void *)(uintptr_t)dev_cpu, (size_t)g_host_regs[i].size_bytes);
             a->cuda_err = free_mem_locked(dev_cpu);

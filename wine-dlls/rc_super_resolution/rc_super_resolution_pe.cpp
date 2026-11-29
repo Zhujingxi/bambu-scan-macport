@@ -6,6 +6,7 @@
 #include <string.h>
 #include <unordered_map>
 #include <string>
+#include <vector>
 
 #include "../../include/bambuscan_protocol.h"
 #include "rc_super_resolution_unix.h"
@@ -235,13 +236,19 @@ static void sr_init_impl(void *self, uint32_t kind, const MsvcString *path_str) 
     iargs.path_ptr    = reinterpret_cast<uint64_t>(path.data());
     LONG st = g_unix_dispatcher(g_unix_handle, SR_UNIX_INIT, &iargs);
 
+    bool destroyed_during_init = false;
     EnterCriticalSection(&g_lock);
     auto it2 = g_instances.find(self);
     if (it2 != g_instances.end() && it2->second.shared && it2->second.shared->id == target_id) {
         it2->second.shared->initialized = (st == 0 && iargs.out_status == BS_OK);
         sync_vendor_layout(self, it2->second.shared);
+    } else if (st == 0 && iargs.out_status == BS_OK) {
+        destroyed_during_init = true;
     }
     LeaveCriticalSection(&g_lock);
+    if (destroyed_during_init) {
+        send_unix_destroy(target_id);
+    }
 }
 
 static void sr_destroy_impl(void *self) {
@@ -365,9 +372,22 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         }
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         if (g_lock_init) {
+            std::vector<uint64_t> destroy_ids;
             EnterCriticalSection(&g_lock);
+            for (auto &kv : g_instances) {
+                uint64_t did = 0;
+                release_shared_locked(kv.second.shared, &did);
+                if (did != 0) destroy_ids.push_back(did);
+            }
             g_instances.clear();
             LeaveCriticalSection(&g_lock);
+            if (!lpvReserved) {
+                for (uint64_t did : destroy_ids) {
+                    send_unix_destroy(did);
+                }
+                DeleteCriticalSection(&g_lock);
+                g_lock_init = false;
+            }
         }
     }
     return TRUE;

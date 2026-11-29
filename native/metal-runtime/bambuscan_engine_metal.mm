@@ -11,20 +11,24 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <memory>
 
 static volatile sig_atomic_t g_running = 1;
+static std::atomic<uint64_t> g_next_client_id{1};
 static void on_sig(int) { g_running = 0; }
 
 struct ClientArgs {
     std::shared_ptr<BsMetalContext> ctx;
     int                            fd;
+    uint64_t                       client_id;
 };
 
 static void *client_thread(void *arg) {
     ClientArgs *ca = (ClientArgs *)arg;
     auto ctx = std::move(ca->ctx);
     int fd = ca->fd;
+    uint64_t client_id = ca->client_id;
     delete ca;
 
     while (g_running) {
@@ -42,7 +46,7 @@ static void *client_thread(void *arg) {
         BsMsgHeader out_hdr;
         uint8_t *out_payload = nullptr;
         int out_fd = -1;
-        bs_metal_handle_request(ctx.get(), &hdr, payload, hdr.payload_size, &out_hdr, &out_payload, &out_fd);
+        bs_metal_handle_request_for_client(ctx.get(), client_id, &hdr, payload, hdr.payload_size, &out_hdr, &out_payload, &out_fd);
         free(payload);
 
         int rc = bs_metal_send_response(fd, &out_hdr, out_payload, out_fd);
@@ -51,6 +55,7 @@ static void *client_thread(void *arg) {
         if (rc != 0) break;
     }
 
+    bs_metal_client_disconnect(ctx.get(), client_id);
     close(fd);
     return nullptr;
 }
@@ -110,7 +115,8 @@ int main(int argc, char **argv) {
             if (errno == EINTR) continue;
             break;
         }
-        ClientArgs *ca = new (std::nothrow) ClientArgs{ctx, cfd};
+        uint64_t cid = g_next_client_id.fetch_add(1, std::memory_order_relaxed);
+        ClientArgs *ca = new (std::nothrow) ClientArgs{ctx, cfd, cid};
         if (!ca) {
             close(cfd);
             continue;
