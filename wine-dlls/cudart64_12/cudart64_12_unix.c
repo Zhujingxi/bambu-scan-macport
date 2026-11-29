@@ -52,7 +52,6 @@ typedef struct SlabInfo {
     uint64_t   gpu_va;
     uint64_t   size_bytes;
     uint8_t   *cpu_base;
-    int        exact_va;
     int        dedicated;
     FreeRange *frees;
     size_t     free_count;
@@ -313,15 +312,12 @@ static int alloc_new_slab_locked(uint64_t min_size, int dedicated, size_t *out_i
     free(resp_raw);
 
     void *cpu = MAP_FAILED;
-    int exact_va = 0;
     mach_vm_address_t req_addr = (mach_vm_address_t)resp.gpu_va;
     if (req_addr >= 0x10000ull) {
         kern_return_t kr = mach_vm_allocate(mach_task_self(), &req_addr, (mach_vm_size_t)resp.size_bytes, VM_FLAGS_FIXED);
         if (kr == KERN_SUCCESS) {
             cpu = mmap((void *)req_addr, (size_t)resp.size_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
-            if (cpu == (void *)req_addr) {
-                exact_va = 1;
-            } else {
+            if (cpu != (void *)req_addr) {
                 if (cpu != MAP_FAILED) munmap(cpu, (size_t)resp.size_bytes);
                 mach_vm_deallocate(mach_task_self(), req_addr, (mach_vm_size_t)resp.size_bytes);
                 cpu = MAP_FAILED;
@@ -330,7 +326,6 @@ static int alloc_new_slab_locked(uint64_t min_size, int dedicated, size_t *out_i
     }
     if (cpu == MAP_FAILED) {
         cpu = mmap(NULL, (size_t)resp.size_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        exact_va = 0;
     }
     close(fd);
     if (cpu == MAP_FAILED) {
@@ -339,19 +334,20 @@ static int alloc_new_slab_locked(uint64_t min_size, int dedicated, size_t *out_i
         return BS_CUDA_ERROR_MEMORY_ALLOCATION;
     }
 
-    if (g_slab_count == g_slab_cap) {
+    size_t idx = 0;
+    while (idx < g_slab_count && g_slabs[idx].cpu_base) ++idx;
+    if (idx == g_slab_cap) {
         size_t nc = g_slab_cap ? g_slab_cap * 2 : 16;
         g_slabs = (SlabInfo *)realloc(g_slabs, nc * sizeof(SlabInfo));
         g_slab_cap = nc;
     }
-    size_t idx = g_slab_count++;
+    if (idx == g_slab_count) ++g_slab_count;
     SlabInfo *s = &g_slabs[idx];
     memset(s, 0, sizeof(*s));
     s->slab_id = resp.slab_id;
     s->gpu_va = resp.gpu_va;
     s->size_bytes = resp.size_bytes;
     s->cpu_base = (uint8_t *)cpu;
-    s->exact_va = exact_va;
     s->dedicated = dedicated;
     slab_add_free_range(s, 0, resp.size_bytes);
     *out_idx = idx;
@@ -596,6 +592,20 @@ static int unix_init(void *args) {
     return 0;
 }
 
+static int release_engine_slab_locked(uint64_t slab_id) {
+    BsShmFreeReq req = { slab_id };
+    uint32_t status = BS_ERR_IO;
+    if (bs_ipc_call(&g_ipc, BS_CMD_SHM_FREE, &req, sizeof(req), &status, NULL, NULL, NULL) != 0)
+        return BS_CUDA_ERROR_UNKNOWN;
+    return status == BS_ERR_NOT_FOUND ? BS_CUDA_SUCCESS : map_bs_err(status);
+}
+
+static void unmap_slab(SlabInfo *slab) {
+    munmap(slab->cpu_base, (size_t)slab->size_bytes);
+    free(slab->frees);
+    memset(slab, 0, sizeof(*slab));
+}
+
 static int unix_shutdown(void *args) {
     (void)args;
     pthread_mutex_lock(&g_lock);
@@ -603,15 +613,9 @@ static int unix_shutdown(void *args) {
     reset_arrays_locked();
     for (size_t i = 0; i < g_slab_count; ++i) {
         SlabInfo *s = &g_slabs[i];
-        if (s->cpu_base) {
-            munmap(s->cpu_base, (size_t)s->size_bytes);
-            if (s->exact_va) {
-                mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)s->gpu_va, (mach_vm_size_t)s->size_bytes);
-            }
-        }
-        BsShmFreeReq freq = { s->slab_id };
-        bs_ipc_call(&g_ipc, BS_CMD_SHM_FREE, &freq, sizeof(freq), NULL, NULL, NULL, NULL);
-        free(s->frees);
+        if (!s->cpu_base) continue;
+        release_engine_slab_locked(s->slab_id);
+        unmap_slab(s);
     }
     free(g_slabs); g_slabs = NULL; g_slab_count = g_slab_cap = 0;
     free(g_allocs); g_allocs = NULL; g_alloc_count = g_alloc_cap = 0;
@@ -690,11 +694,18 @@ static int alloc_mem_locked(uint64_t size, uint64_t *out_cpu, uint64_t *out_gpu)
 
 static int free_mem_locked(uint64_t ptr) {
     if (!ptr) return BS_CUDA_SUCCESS;
-    flush_all_streams_locked(1);
+    int err = flush_all_streams_locked(1);
+    if (err != BS_CUDA_SUCCESS) return err;
     for (size_t i = 0; i < g_alloc_count; ++i) {
         if (g_allocs[i].cpu_ptr == ptr || g_allocs[i].gpu_va == ptr) {
             SlabInfo *s = &g_slabs[g_allocs[i].slab_idx];
-            slab_add_free_range(s, g_allocs[i].off, g_allocs[i].size_bytes);
+            if (s->dedicated) {
+                err = release_engine_slab_locked(s->slab_id);
+                if (err != BS_CUDA_SUCCESS) return err;
+                unmap_slab(s);
+            } else {
+                slab_add_free_range(s, g_allocs[i].off, g_allocs[i].size_bytes);
+            }
             g_allocs[i] = g_allocs[--g_alloc_count];
             return BS_CUDA_SUCCESS;
         }
@@ -1550,15 +1561,14 @@ static int unix_array_alloc(void *args) {
 static int unix_array_free(void *args) {
     CudartArrayFreeArgs *a = (CudartArrayFreeArgs *)args;
     pthread_mutex_lock(&g_lock);
-    flush_all_streams_locked(1);
+    a->cuda_err = BS_CUDA_SUCCESS;
     for (size_t i = 0; i < g_arr_count; ++i) {
         if (g_arrays[i].array_handle == a->array_handle) {
-            free_mem_locked(g_arrays[i].cpu_ptr);
-            g_arrays[i] = g_arrays[--g_arr_count];
+            a->cuda_err = free_mem_locked(g_arrays[i].cpu_ptr);
+            if (a->cuda_err == BS_CUDA_SUCCESS) g_arrays[i] = g_arrays[--g_arr_count];
             break;
         }
     }
-    a->cuda_err = BS_CUDA_SUCCESS;
     pthread_mutex_unlock(&g_lock);
     return 0;
 }
@@ -1721,11 +1731,9 @@ static int unix_host_unregister(void *args) {
         if (g_host_regs[i].host_ptr == a->host_ptr) {
             uint64_t dev_cpu = ptr_to_cpu_ptr(g_host_regs[i].dev_ptr, NULL);
             memcpy((void *)(uintptr_t)g_host_regs[i].host_ptr, (const void *)(uintptr_t)dev_cpu, (size_t)g_host_regs[i].size_bytes);
-            g_host_regs[i] = g_host_regs[--g_host_reg_count];
+            a->cuda_err = free_mem_locked(dev_cpu);
+            if (a->cuda_err == BS_CUDA_SUCCESS) g_host_regs[i] = g_host_regs[--g_host_reg_count];
             pthread_mutex_unlock(&g_lock);
-            CudartFreeArgs fa = { dev_cpu, 0, 0 };
-            unix_free(&fa);
-            a->cuda_err = BS_CUDA_SUCCESS;
             return 0;
         }
     }

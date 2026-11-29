@@ -555,6 +555,23 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    const size_t dedicated_bytes = 16 * 1024 * 1024;
+    for (int cycle = 0; cycle < 4; ++cycle) {
+        void *first = nullptr, *second = nullptr;
+        CHECK(cudaMalloc(&first, dedicated_bytes));
+        CHECK(cudaMalloc(&second, dedicated_bytes));
+        CHECK(cudaFree(first));
+        CHECK(cudaMalloc(&first, dedicated_bytes));
+        CHECK(cudaFree(second));
+        CHECK(cudaFree(first));
+        size_t available = 0;
+        CHECK(cudaMemGetInfo(&available, &tmem));
+        if (available + dedicated_bytes / 2 < fmem) {
+            fprintf(stderr, "Dedicated buffers retained %zu bytes after cycle %d\n", fmem - available, cycle);
+            return 1;
+        }
+    }
+
     // Cold fatbin compile timing
     FatBinBuilder fb;
     std::string cold_ptx = precompiled ? TEST_PTX : std::string("// cold-salt-") +
