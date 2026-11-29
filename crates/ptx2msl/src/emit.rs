@@ -436,9 +436,29 @@ inline uint _ptx_ld_volatile_dev_u32(device const uchar* p) {
     }
     return _ptx_read_bytes_dev<uint>(p);
 }
-inline ulong _ptx_ld_volatile_dev_u64(device const uchar* p) {
+inline ulong _ptx_ld_volatile_dev_u64(_PtxCtx ctx, device const uchar* p) {
+    if ((((ulong)p) & 7ul) == 0ul) {
+        uint h = (uint)((((ulong)p) >> 3) ^ (((ulong)p) >> 15)) & 4095u;
+        device atomic_uint* lk = &ctx.locks[h];
+        ulong res = 0ul;
+        bool done = false;
+        while (simd_any(!done)) {
+            if (!done) {
+                uint exp = 0u;
+                if (atomic_compare_exchange_weak_explicit(lk, &exp, 1u, memory_order_relaxed, memory_order_relaxed)) {
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    res = *(volatile device const ulong*)p;
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    atomic_store_explicit(lk, 0u, memory_order_relaxed);
+                    done = true;
+                }
+            }
+        }
+        return res;
+    }
     if ((((ulong)p) & 3ul) == 0ul) {
         uint lo = atomic_load_explicit((device atomic_uint*)(ulong)p, memory_order_relaxed);
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         uint hi = atomic_load_explicit((device atomic_uint*)(ulong)(p + 4), memory_order_relaxed);
         return as_type<ulong>(uint2(lo, hi));
     }
@@ -451,11 +471,30 @@ inline void _ptx_st_volatile_dev_u32(device uchar* p, uint v) {
     }
     _ptx_write_bytes_dev<uint>(p, v);
 }
-inline void _ptx_st_volatile_dev_u64(device uchar* p, ulong v) {
+inline void _ptx_st_volatile_dev_u64(_PtxCtx ctx, device uchar* p, ulong v) {
+    if ((((ulong)p) & 7ul) == 0ul) {
+        uint h = (uint)((((ulong)p) >> 3) ^ (((ulong)p) >> 15)) & 4095u;
+        device atomic_uint* lk = &ctx.locks[h];
+        bool done = false;
+        while (simd_any(!done)) {
+            if (!done) {
+                uint exp = 0u;
+                if (atomic_compare_exchange_weak_explicit(lk, &exp, 1u, memory_order_relaxed, memory_order_relaxed)) {
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    *(volatile device ulong*)p = v;
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    atomic_store_explicit(lk, 0u, memory_order_relaxed);
+                    done = true;
+                }
+            }
+        }
+        return;
+    }
     if ((((ulong)p) & 3ul) == 0ul) {
         uint2 _u = as_type<uint2>(v);
-        atomic_store_explicit((device atomic_uint*)(ulong)p, _u.x, memory_order_relaxed);
         atomic_store_explicit((device atomic_uint*)(ulong)(p + 4), _u.y, memory_order_relaxed);
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        atomic_store_explicit((device atomic_uint*)(ulong)p, _u.x, memory_order_relaxed);
         return;
     }
     _ptx_write_bytes_dev<ulong>(p, v);
@@ -482,7 +521,7 @@ inline uint _ptx_atom32_dev(device uchar* p, int op, uint v1, uint v2) {
         }
         case 10: {
             uint exp = v1;
-            atomic_compare_exchange_weak_explicit(au, &exp, v2, memory_order_relaxed, memory_order_relaxed);
+            while (!atomic_compare_exchange_weak_explicit(au, &exp, v2, memory_order_relaxed, memory_order_relaxed) && exp == v1) {}
             return exp;
         }
         case 11: { // f32 add
@@ -513,7 +552,7 @@ inline uint _ptx_atom32_tg(threadgroup uchar* p, int op, uint v1, uint v2) {
         }
         case 10: {
             uint exp = v1;
-            atomic_compare_exchange_weak_explicit(au, &exp, v2, memory_order_relaxed, memory_order_relaxed);
+            while (!atomic_compare_exchange_weak_explicit(au, &exp, v2, memory_order_relaxed, memory_order_relaxed) && exp == v1) {}
             return exp;
         }
         case 11: { // f32 add via CAS loop on threadgroup atomic_uint
@@ -2217,53 +2256,89 @@ impl<'a> FuncEmitCtx<'a> {
         }
 
         let _ = write!(out, "{{ ulong _la = ({addr_expr}); ");
-        for (i, d) in dsts.iter().enumerate() {
-            let elem_off = (i as u32) * esz;
-            let e_addr = if elem_off == 0 { "_la".to_string() } else { format!("(_la + {elem_off}ul)") };
-            let read_e = match space {
-                StateSpace::Param => match pback {
-                    Some(ParamBacking::ThreadCallBuf) => format!("_ptx_read_bytes_dev<{msl_t}>(_cparams + (uint){e_addr})"),
-                    Some(ParamBacking::ThreadFnBuf) => format!("_ptx_read_bytes_dev<{msl_t}>(_fn_params_buf + (uint){e_addr})"),
-                    Some(ParamBacking::ThreadRet(ri)) => format!("_ptx_read_bytes_dev<{msl_t}>(_ret_{ri} + (uint){e_addr})"),
-                    _ => format!("_ptx_read_bytes_const<{msl_t}>(_ptx_ctx.params + (uint){e_addr})"),
-                },
-                StateSpace::Const => format!("_ptx_read_bytes_dev<{msl_t}>(_ptx_ctx.consts + ({e_addr} & ~_BS_PTR_TAG_MASK))"),
-                StateSpace::Local => format!("_ptx_read_bytes_dev<{msl_t}>(_ptx_ctx.lmem + (uint)({e_addr} & ~_BS_PTR_TAG_MASK))"),
-                StateSpace::Shared => {
-                    if self.spilled_smem {
-                        if is_vol && esz == 4 {
-                            format!("((((uint)({e_addr}) & 0x80000000u) != 0u) ? (*(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, {e_addr})) : as_type<{msl_t}>(_ptx_ld_volatile_dev_u32(_ptx_ctx.spill_smem + ({e_addr} & 0x3FFFFFFFul))))")
-                        } else if is_vol && esz == 8 {
-                            format!("((((uint)({e_addr}) & 0x80000000u) != 0u) ? (*(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, {e_addr})) : as_type<{msl_t}>(_ptx_ld_volatile_dev_u64(_ptx_ctx.spill_smem + ({e_addr} & 0x3FFFFFFFul))))")
-                        } else {
-                            format!("_ptx_ld_shared_spilled<{msl_t}>(_ptx_ctx, {e_addr})")
-                        }
-                    } else if is_vol {
-                        format!("(*(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, {e_addr}))")
-                    } else {
-                        format!("_ptx_read_bytes_tg<{msl_t}>(_ptx_smem_ptr(_ptx_ctx, {e_addr}))")
-                    }
-                }
+        if is_vol && vec_len == 2 && esz == 4
+            && matches!(space, StateSpace::Global | StateSpace::Generic | StateSpace::Reg)
+        {
+            self.uses_locks = true;
+            match space {
                 StateSpace::Global => {
-                    if is_vol && esz == 4 {
-                        format!("as_type<{msl_t}>(_ptx_ld_volatile_dev_u32((device const uchar*)({e_addr} & ~_BS_PTR_TAG_MASK)))")
-                    } else if is_vol && esz == 8 {
-                        format!("as_type<{msl_t}>(_ptx_ld_volatile_dev_u64((device const uchar*)({e_addr} & ~_BS_PTR_TAG_MASK)))")
-                    } else {
-                        format!("_ptx_read_bytes_dev<{msl_t}>((device const uchar*)({e_addr} & ~_BS_PTR_TAG_MASK))")
-                    }
+                    let _ = write!(
+                        out,
+                        "uint2 _lv = as_type<uint2>(_ptx_ld_volatile_dev_u64(_ptx_ctx, (device const uchar*)(_la & ~_BS_PTR_TAG_MASK))); "
+                    );
                 }
-                StateSpace::Generic | StateSpace::Reg => {
-                    if is_vol && (esz == 4 || esz == 8) {
-                        let fn_name = if esz == 4 { "_ptx_ld_volatile_dev_u32" } else { "_ptx_ld_volatile_dev_u64" };
-                        format!("((({e_addr} >> 56) == 0ul) ? as_type<{msl_t}>({fn_name}((device const uchar*){e_addr})) : _ptx_ld_generic<{msl_t}>(_ptx_ctx, {e_addr}))")
-                    } else {
-                        format!("_ptx_ld_generic<{msl_t}>(_ptx_ctx, {e_addr})")
-                    }
+                _ => {
+                    let _ = write!(
+                        out,
+                        "uint2 _lv; if ((_la >> 56) == 0ul) {{ _lv = as_type<uint2>(_ptx_ld_volatile_dev_u64(_ptx_ctx, (device const uchar*)_la)); }} else {{ _lv.x = as_type<uint>(_ptx_ld_generic<{msl_t}>(_ptx_ctx, _la)); _lv.y = as_type<uint>(_ptx_ld_generic<{msl_t}>(_ptx_ctx, (_la + 4ul))); }} "
+                    );
                 }
-            };
-            let assign = self.assign_to(d, &read_e, ty)?;
-            let _ = write!(out, "{assign} ");
+            }
+            let a0 = self.assign_to(dsts[0], &format!("as_type<{msl_t}>(_lv.x)"), ty)?;
+            let a1 = self.assign_to(dsts[1], &format!("as_type<{msl_t}>(_lv.y)"), ty)?;
+            let _ = write!(out, "{a0} {a1} ");
+        } else if is_vol && vec_len == 2 && esz == 4 && space == StateSpace::Shared && self.spilled_smem {
+            self.uses_locks = true;
+            let _ = write!(
+                out,
+                "uint2 _lv; if (((uint)(_la) & 0x80000000u) != 0u) {{ _lv.x = as_type<uint>(*(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, _la)); _lv.y = as_type<uint>(*(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, (_la + 4ul))); }} else {{ _lv = as_type<uint2>(_ptx_ld_volatile_dev_u64(_ptx_ctx, _ptx_ctx.spill_smem + (_la & 0x3FFFFFFFul))); }} "
+            );
+            let a0 = self.assign_to(dsts[0], &format!("as_type<{msl_t}>(_lv.x)"), ty)?;
+            let a1 = self.assign_to(dsts[1], &format!("as_type<{msl_t}>(_lv.y)"), ty)?;
+            let _ = write!(out, "{a0} {a1} ");
+        } else {
+            for (i, d) in dsts.iter().enumerate() {
+                let elem_off = (i as u32) * esz;
+                let e_addr = if elem_off == 0 { "_la".to_string() } else { format!("(_la + {elem_off}ul)") };
+                let read_e = match space {
+                    StateSpace::Param => match pback {
+                        Some(ParamBacking::ThreadCallBuf) => format!("_ptx_read_bytes_dev<{msl_t}>(_cparams + (uint){e_addr})"),
+                        Some(ParamBacking::ThreadFnBuf) => format!("_ptx_read_bytes_dev<{msl_t}>(_fn_params_buf + (uint){e_addr})"),
+                        Some(ParamBacking::ThreadRet(ri)) => format!("_ptx_read_bytes_dev<{msl_t}>(_ret_{ri} + (uint){e_addr})"),
+                        _ => format!("_ptx_read_bytes_const<{msl_t}>(_ptx_ctx.params + (uint){e_addr})"),
+                    },
+                    StateSpace::Const => format!("_ptx_read_bytes_dev<{msl_t}>(_ptx_ctx.consts + ({e_addr} & ~_BS_PTR_TAG_MASK))"),
+                    StateSpace::Local => format!("_ptx_read_bytes_dev<{msl_t}>(_ptx_ctx.lmem + (uint)({e_addr} & ~_BS_PTR_TAG_MASK))"),
+                    StateSpace::Shared => {
+                        if self.spilled_smem {
+                            if is_vol && esz == 4 {
+                                format!("((((uint)({e_addr}) & 0x80000000u) != 0u) ? (*(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, {e_addr})) : as_type<{msl_t}>(_ptx_ld_volatile_dev_u32(_ptx_ctx.spill_smem + ({e_addr} & 0x3FFFFFFFul))))")
+                            } else if is_vol && esz == 8 {
+                                self.uses_locks = true;
+                                format!("((((uint)({e_addr}) & 0x80000000u) != 0u) ? (*(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, {e_addr})) : as_type<{msl_t}>(_ptx_ld_volatile_dev_u64(_ptx_ctx, _ptx_ctx.spill_smem + ({e_addr} & 0x3FFFFFFFul))))")
+                            } else {
+                                format!("_ptx_ld_shared_spilled<{msl_t}>(_ptx_ctx, {e_addr})")
+                            }
+                        } else if is_vol {
+                            format!("(*(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, {e_addr}))")
+                        } else {
+                            format!("_ptx_read_bytes_tg<{msl_t}>(_ptx_smem_ptr(_ptx_ctx, {e_addr}))")
+                        }
+                    }
+                    StateSpace::Global => {
+                        if is_vol && esz == 4 {
+                            format!("as_type<{msl_t}>(_ptx_ld_volatile_dev_u32((device const uchar*)({e_addr} & ~_BS_PTR_TAG_MASK)))")
+                        } else if is_vol && esz == 8 {
+                            self.uses_locks = true;
+                            format!("as_type<{msl_t}>(_ptx_ld_volatile_dev_u64(_ptx_ctx, (device const uchar*)({e_addr} & ~_BS_PTR_TAG_MASK)))")
+                        } else {
+                            format!("_ptx_read_bytes_dev<{msl_t}>((device const uchar*)({e_addr} & ~_BS_PTR_TAG_MASK))")
+                        }
+                    }
+                    StateSpace::Generic | StateSpace::Reg => {
+                        if is_vol && esz == 4 {
+                            format!("((({e_addr} >> 56) == 0ul) ? as_type<{msl_t}>(_ptx_ld_volatile_dev_u32((device const uchar*){e_addr})) : _ptx_ld_generic<{msl_t}>(_ptx_ctx, {e_addr}))")
+                        } else if is_vol && esz == 8 {
+                            self.uses_locks = true;
+                            format!("((({e_addr} >> 56) == 0ul) ? as_type<{msl_t}>(_ptx_ld_volatile_dev_u64(_ptx_ctx, (device const uchar*){e_addr})) : _ptx_ld_generic<{msl_t}>(_ptx_ctx, {e_addr}))")
+                        } else {
+                            format!("_ptx_ld_generic<{msl_t}>(_ptx_ctx, {e_addr})")
+                        }
+                    }
+                };
+                let assign = self.assign_to(d, &read_e, ty)?;
+                let _ = write!(out, "{assign} ");
+            }
         }
         if has_acq {
             Self::emit_seq_cst_fence(space, out);
@@ -2300,66 +2375,105 @@ impl<'a> FuncEmitCtx<'a> {
         if has_rel {
             Self::emit_seq_cst_fence(space, out);
         }
-        for (i, s) in srcs.iter().enumerate() {
-            let val_e = self.read_as(s, ty)?;
-            let elem_off = (i as u32) * esz;
-            let e_addr = if elem_off == 0 { "_sa".to_string() } else { format!("(_sa + {elem_off}ul)") };
-            let typed_v = val_e;
+        if is_vol && vec_len == 2 && esz == 4
+            && matches!(space, StateSpace::Global | StateSpace::Generic | StateSpace::Reg)
+        {
+            self.uses_locks = true;
+            let v0 = self.read_as(srcs[0], ty)?;
+            let v1 = self.read_as(srcs[1], ty)?;
             match space {
-                StateSpace::Param => match pback {
-                    Some(ParamBacking::ThreadRet(ri)) => {
-                        let _ = write!(out, "_ptx_write_bytes_dev<{msl_t}>(_ret_{ri} + (uint){e_addr}, {typed_v}); ");
-                    }
-                    Some(ParamBacking::ThreadFnBuf) => {
-                        let _ = write!(out, "_ptx_write_bytes_dev<{msl_t}>(_fn_params_buf + (uint){e_addr}, {typed_v}); ");
-                    }
-                    _ => {
-                        let _ = write!(out, "_ptx_write_bytes_dev<{msl_t}>(_cparams + (uint){e_addr}, {typed_v}); ");
-                    }
-                },
-                StateSpace::Local => {
-                    let _ = write!(out, "_ptx_write_bytes_dev<{msl_t}>(_ptx_ctx.lmem + (uint)({e_addr} & ~_BS_PTR_TAG_MASK), {typed_v}); ");
-                }
-                StateSpace::Shared => {
-                    if self.spilled_smem {
-                        if is_vol && esz == 4 {
-                            let _ = write!(out, "if (((uint)({e_addr}) & 0x80000000u) != 0u) {{ *(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, {e_addr}) = {typed_v}; }} else {{ _ptx_st_volatile_dev_u32(_ptx_ctx.spill_smem + ({e_addr} & 0x3FFFFFFFul), as_type<uint>({typed_v})); }} ");
-                        } else if is_vol && esz == 8 {
-                            let _ = write!(out, "if (((uint)({e_addr}) & 0x80000000u) != 0u) {{ *(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, {e_addr}) = {typed_v}; }} else {{ _ptx_st_volatile_dev_u64(_ptx_ctx.spill_smem + ({e_addr} & 0x3FFFFFFFul), as_type<ulong>({typed_v})); }} ");
-                        } else {
-                            let _ = write!(out, "_ptx_st_shared_spilled<{msl_t}>(_ptx_ctx, {e_addr}, {typed_v}); ");
-                        }
-                    } else if is_vol {
-                        let _ = write!(out, "*(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, {e_addr}) = {typed_v}; ");
-                    } else {
-                        let _ = write!(out, "_ptx_write_bytes_tg<{msl_t}>(_ptx_smem_ptr(_ptx_ctx, {e_addr}), {typed_v}); ");
-                    }
-                }
                 StateSpace::Global => {
-                    if is_vol && esz == 4 {
-                        let _ = write!(out, "_ptx_st_volatile_dev_u32((device uchar*)({e_addr} & ~_BS_PTR_TAG_MASK), as_type<uint>({typed_v})); ");
-                    } else if is_vol && esz == 8 {
-                        let _ = write!(out, "_ptx_st_volatile_dev_u64((device uchar*)({e_addr} & ~_BS_PTR_TAG_MASK), as_type<ulong>({typed_v})); ");
-                    } else {
-                        let _ = write!(out, "_ptx_write_bytes_dev<{msl_t}>((device uchar*)({e_addr} & ~_BS_PTR_TAG_MASK), {typed_v}); ");
+                    let _ = write!(
+                        out,
+                        "_ptx_st_volatile_dev_u64(_ptx_ctx, (device uchar*)(_sa & ~_BS_PTR_TAG_MASK), as_type<ulong>(uint2(as_type<uint>({v0}), as_type<uint>({v1})))); "
+                    );
+                }
+                _ => {
+                    let _ = write!(
+                        out,
+                        "if ((_sa >> 56) == 0ul) {{ _ptx_st_volatile_dev_u64(_ptx_ctx, (device uchar*)_sa, as_type<ulong>(uint2(as_type<uint>({v0}), as_type<uint>({v1})))); }} else {{ _ptx_st_generic<{msl_t}>(_ptx_ctx, (_sa + 4ul), {v1}); _ptx_st_generic<{msl_t}>(_ptx_ctx, _sa, {v0}); }} "
+                    );
+                }
+            }
+        } else if is_vol && vec_len == 2 && esz == 4 && space == StateSpace::Shared && self.spilled_smem {
+            self.uses_locks = true;
+            let v0 = self.read_as(srcs[0], ty)?;
+            let v1 = self.read_as(srcs[1], ty)?;
+            let _ = write!(
+                out,
+                "if (((uint)(_sa) & 0x80000000u) != 0u) {{ *(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, (_sa + 4ul)) = {v1}; *(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, _sa) = {v0}; }} else {{ _ptx_st_volatile_dev_u64(_ptx_ctx, _ptx_ctx.spill_smem + (_sa & 0x3FFFFFFFul), as_type<ulong>(uint2(as_type<uint>({v0}), as_type<uint>({v1})))); }} "
+            );
+        } else {
+            let indices: Vec<usize> = if is_vol && vec_len > 1 {
+                (0..srcs.len()).rev().collect()
+            } else {
+                (0..srcs.len()).collect()
+            };
+            for i in indices {
+                let s = srcs[i];
+                let val_e = self.read_as(s, ty)?;
+                let elem_off = (i as u32) * esz;
+                let e_addr = if elem_off == 0 { "_sa".to_string() } else { format!("(_sa + {elem_off}ul)") };
+                let typed_v = val_e;
+                match space {
+                    StateSpace::Param => match pback {
+                        Some(ParamBacking::ThreadRet(ri)) => {
+                            let _ = write!(out, "_ptx_write_bytes_dev<{msl_t}>(_ret_{ri} + (uint){e_addr}, {typed_v}); ");
+                        }
+                        Some(ParamBacking::ThreadFnBuf) => {
+                            let _ = write!(out, "_ptx_write_bytes_dev<{msl_t}>(_fn_params_buf + (uint){e_addr}, {typed_v}); ");
+                        }
+                        _ => {
+                            let _ = write!(out, "_ptx_write_bytes_dev<{msl_t}>(_cparams + (uint){e_addr}, {typed_v}); ");
+                        }
+                    },
+                    StateSpace::Local => {
+                        let _ = write!(out, "_ptx_write_bytes_dev<{msl_t}>(_ptx_ctx.lmem + (uint)({e_addr} & ~_BS_PTR_TAG_MASK), {typed_v}); ");
                     }
-                }
-                StateSpace::Const => {
-                    let _ = write!(out, "_ptx_write_bytes_dev<{msl_t}>(_ptx_ctx.consts + ({e_addr} & ~_BS_PTR_TAG_MASK), {typed_v}); ");
-                }
-                StateSpace::Generic | StateSpace::Reg => {
-                    if is_vol && (esz == 4 || esz == 8) {
-                        let (fn_name, cast_ty) = if esz == 4 {
-                            ("_ptx_st_volatile_dev_u32", "uint")
+                    StateSpace::Shared => {
+                        if self.spilled_smem {
+                            if is_vol && esz == 4 {
+                                let _ = write!(out, "if (((uint)({e_addr}) & 0x80000000u) != 0u) {{ *(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, {e_addr}) = {typed_v}; }} else {{ _ptx_st_volatile_dev_u32(_ptx_ctx.spill_smem + ({e_addr} & 0x3FFFFFFFul), as_type<uint>({typed_v})); }} ");
+                            } else if is_vol && esz == 8 {
+                                self.uses_locks = true;
+                                let _ = write!(out, "if (((uint)({e_addr}) & 0x80000000u) != 0u) {{ *(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, {e_addr}) = {typed_v}; }} else {{ _ptx_st_volatile_dev_u64(_ptx_ctx, _ptx_ctx.spill_smem + ({e_addr} & 0x3FFFFFFFul), as_type<ulong>({typed_v})); }} ");
+                            } else {
+                                let _ = write!(out, "_ptx_st_shared_spilled<{msl_t}>(_ptx_ctx, {e_addr}, {typed_v}); ");
+                            }
+                        } else if is_vol {
+                            let _ = write!(out, "*(volatile threadgroup {msl_t}*)_ptx_smem_ptr(_ptx_ctx, {e_addr}) = {typed_v}; ");
                         } else {
-                            ("_ptx_st_volatile_dev_u64", "ulong")
-                        };
-                        let _ = write!(
-                            out,
-                            "if (({e_addr} >> 56) == 0ul) {{ {fn_name}((device uchar*){e_addr}, as_type<{cast_ty}>({typed_v})); }} else {{ _ptx_st_generic<{msl_t}>(_ptx_ctx, {e_addr}, {typed_v}); }} "
-                        );
-                    } else {
-                        let _ = write!(out, "_ptx_st_generic<{msl_t}>(_ptx_ctx, {e_addr}, {typed_v}); ");
+                            let _ = write!(out, "_ptx_write_bytes_tg<{msl_t}>(_ptx_smem_ptr(_ptx_ctx, {e_addr}), {typed_v}); ");
+                        }
+                    }
+                    StateSpace::Global => {
+                        if is_vol && esz == 4 {
+                            let _ = write!(out, "_ptx_st_volatile_dev_u32((device uchar*)({e_addr} & ~_BS_PTR_TAG_MASK), as_type<uint>({typed_v})); ");
+                        } else if is_vol && esz == 8 {
+                            self.uses_locks = true;
+                            let _ = write!(out, "_ptx_st_volatile_dev_u64(_ptx_ctx, (device uchar*)({e_addr} & ~_BS_PTR_TAG_MASK), as_type<ulong>({typed_v})); ");
+                        } else {
+                            let _ = write!(out, "_ptx_write_bytes_dev<{msl_t}>((device uchar*)({e_addr} & ~_BS_PTR_TAG_MASK), {typed_v}); ");
+                        }
+                    }
+                    StateSpace::Const => {
+                        let _ = write!(out, "_ptx_write_bytes_dev<{msl_t}>(_ptx_ctx.consts + ({e_addr} & ~_BS_PTR_TAG_MASK), {typed_v}); ");
+                    }
+                    StateSpace::Generic | StateSpace::Reg => {
+                        if is_vol && esz == 4 {
+                            let _ = write!(
+                                out,
+                                "if (({e_addr} >> 56) == 0ul) {{ _ptx_st_volatile_dev_u32((device uchar*){e_addr}, as_type<uint>({typed_v})); }} else {{ _ptx_st_generic<{msl_t}>(_ptx_ctx, {e_addr}, {typed_v}); }} "
+                            );
+                        } else if is_vol && esz == 8 {
+                            self.uses_locks = true;
+                            let _ = write!(
+                                out,
+                                "if (({e_addr} >> 56) == 0ul) {{ _ptx_st_volatile_dev_u64(_ptx_ctx, (device uchar*){e_addr}, as_type<ulong>({typed_v})); }} else {{ _ptx_st_generic<{msl_t}>(_ptx_ctx, {e_addr}, {typed_v}); }} "
+                            );
+                        } else {
+                            let _ = write!(out, "_ptx_st_generic<{msl_t}>(_ptx_ctx, {e_addr}, {typed_v}); ");
+                        }
                     }
                 }
             }

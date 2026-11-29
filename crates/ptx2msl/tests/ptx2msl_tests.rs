@@ -294,3 +294,49 @@ fn test_volatile_acquire_release_and_nanosleep_coherency() {
     let after_smem_rel_fence = &after_smem_acq[smem_rel_fence_pos + tg_fence.len()..];
     assert!(after_smem_rel_fence.contains("*(volatile threadgroup uint*)"));
 }
+
+#[test]
+fn test_volatile_v2_u32_and_strong_atom32_cas() {
+    let ptx = r#"
+.version 8.4
+.target sm_86
+.address_size 64
+
+.visible .entry cub_tile_and_cas(.param .u64 ptr) {
+    .reg .u32 %r<6>;
+    .reg .u64 %rd<2>;
+
+    ld.param.u64 %rd0, [ptr];
+    ld.volatile.global.v2.u32 {%r0, %r1}, [%rd0];
+    st.volatile.global.v2.u32 [%rd0+8], {%r0, %r1};
+    ld.volatile.v2.u32 {%r2, %r3}, [%rd0+16];
+    st.volatile.v2.u32 [%rd0+24], {%r2, %r3};
+    atom.global.cas.b32 %r4, [%rd0+32], %r0, %r1;
+    ret;
+}
+"#;
+    let res = compile_ptx_to_msl(ptx).expect("should compile");
+    let msl = &res.msl_source;
+    assert_eq!(res.kernels.len(), 1);
+    assert!(res.kernels[0].uses_locks, "64-bit volatile v2.u32 uses striped lock table");
+
+    // 32-bit CAS retries weak compare-exchange on spurious failure (exp == v1) in both dev and tg helpers
+    assert_eq!(
+        msl.matches("while (!atomic_compare_exchange_weak_explicit(au, &exp, v2, memory_order_relaxed, memory_order_relaxed) && exp == v1) {}").count(),
+        2
+    );
+
+    // 64-bit volatile helpers serialize 8-byte aligned accesses via ctx.locks and store high word first on 4-byte fallback
+    let st64_start = msl.find("inline void _ptx_st_volatile_dev_u64").expect("st64 helper");
+    let st64_end = msl[st64_start..].find("// 32-bit atomics").expect("st64 end") + st64_start;
+    let st64_body = &msl[st64_start..st64_end];
+    assert!(st64_body.contains("ctx.locks[h]"));
+    let hi_pos = st64_body.find("(p + 4), _u.y").expect("hi store");
+    let lo_pos = st64_body.find("p, _u.x").expect("lo store");
+    assert!(hi_pos < lo_pos, "4-byte fallback must store high word before low word");
+
+    let k_pos = msl.find("kernel void cub_tile_and_cas").expect("kernel");
+    let k_body = &msl[k_pos..];
+    assert_eq!(k_body.matches("_ptx_ld_volatile_dev_u64(_ptx_ctx").count(), 2);
+    assert_eq!(k_body.matches("_ptx_st_volatile_dev_u64(_ptx_ctx").count(), 2);
+}

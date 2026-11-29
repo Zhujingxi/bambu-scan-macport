@@ -968,26 +968,49 @@ int main(int argc, char **argv) {
         CHECK(cudaMalloc((void **)&d_gl_out, 16 * sizeof(uint32_t)));
         void *args_gl[] = { &gl_surf, &d_gl_out };
         CHECK(cudaLaunchKernel((const void *)&stub_surface_rw, dim3(1), dim3(4, 4, 1), args_gl, 0, nullptr));
-        CHECK(cudaGraphicsUnmapResources(1, &gl_res, nullptr));
 
         uint32_t gl_pixels[16] = {};
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, gl_pixels);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        for (uint32_t y = 0; y < 4; ++y) {
-            for (uint32_t x = 0; x < 4; ++x) {
-                uint32_t idx = y * 4 + x;
-                uint32_t exp = 100u + x + y;
-                if (gl_pixels[idx] != exp || d_gl_out[idx] != exp) {
-                    fprintf(stderr, "Test 12 CUDA-GL interop mismatch at (%u,%u): gl=%u kern=%u exp=%u\n",
-                            x, y, gl_pixels[idx], d_gl_out[idx], exp);
-                    return 1;
-                }
+        auto read_tex = [&]() {
+            memset(gl_pixels, 0, sizeof(gl_pixels));
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, gl_pixels);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        };
+        // Bambu Scan keeps its textures mapped for good, so the texture must follow each write while mapped:
+        // a surface-writing kernel at the next synchronization, a copy into the array at once
+        CHECK(cudaDeviceSynchronize());
+        read_tex();
+        for (uint32_t idx = 0; idx < 16; ++idx) {
+            uint32_t exp = 100u + idx % 4 + idx / 4;
+            if (gl_pixels[idx] != exp || d_gl_out[idx] != exp) {
+                fprintf(stderr, "Test 12 mapped surface write not in texture at %u: gl=%u kern=%u exp=%u\n",
+                        idx, gl_pixels[idx], d_gl_out[idx], exp);
+                return 1;
             }
         }
-        printf("12. CUDA-GL Interop 4x4 GL_R32F: gl[0]=%u gl[15]=%u OK\n", gl_pixels[0], gl_pixels[15]);
+        uint32_t *d_fill = nullptr;
+        CHECK(cudaMalloc((void **)&d_fill, 16 * sizeof(uint32_t)));
+        for (uint32_t idx = 0; idx < 16; ++idx) d_fill[idx] = 500u + idx;
+        CHECK(cudaMemcpyToArray(gl_arr, 0, 0, d_fill, 16 * sizeof(uint32_t), 3 /* DeviceToDevice */));
+        read_tex();
+        for (uint32_t idx = 0; idx < 16; ++idx) {
+            if (gl_pixels[idx] != 500u + idx) {
+                fprintf(stderr, "Test 12 mapped array copy not in texture at %u: gl=%u\n", idx, gl_pixels[idx]);
+                return 1;
+            }
+        }
+        d_fill[0] = 777u;
+        CHECK(cudaMemcpyToArray(gl_arr, 0, 0, d_fill, 16 * sizeof(uint32_t), 3 /* DeviceToDevice */));
+        CHECK(cudaGraphicsUnmapResources(1, &gl_res, nullptr));
+        read_tex();
+        if (gl_pixels[0] != 777u || gl_pixels[15] != 515u) {
+            fprintf(stderr, "Test 12 unmap mismatch: gl[0]=%u gl[15]=%u\n", gl_pixels[0], gl_pixels[15]);
+            return 1;
+        }
+        printf("12. CUDA-GL Interop 4x4 GL_R32F, live while mapped: gl[0]=%u gl[15]=%u OK\n", gl_pixels[0], gl_pixels[15]);
 
+        CHECK(cudaFree(d_fill));
         CHECK(cudaFree(d_gl_out));
         CHECK(cudaDestroySurfaceObject(gl_surf));
         CHECK(cudaGraphicsUnregisterResource(gl_res));

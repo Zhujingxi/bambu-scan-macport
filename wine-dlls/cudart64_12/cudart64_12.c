@@ -80,6 +80,15 @@ typedef struct CallConfigStack {
     int            top;
 } CallConfigStack;
 
+/* Live GL images: see the OpenGL interop section */
+static unsigned int live_watch_surfaces(uint64_t *surfs, void **owners);
+static void live_mark_dirty(void *owner);
+static void live_array_written(void *array);
+static void live_surface_created(void *array, uint64_t surf);
+static void live_surface_destroyed(uint64_t surf);
+static void live_upload_dirty(int already_synced);
+static volatile LONG g_live_count;
+
 static int unix_call(unsigned int op, void *args) {
     if (!g_dispatcher || !g_unix_handle) return 3; /* cudaErrorInitializationError */
     NTSTATUS st = g_dispatcher(g_unix_handle, op, args);
@@ -234,6 +243,7 @@ int CUDARTAPI cudaDeviceReset(void) {
 int CUDARTAPI cudaDeviceSynchronize(void) {
     CudartStreamArgs a = {0, 0, 0};
     unix_call(CUDART_UNIX_DEVICE_SYNC, &a);
+    live_upload_dirty(1);
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
@@ -450,7 +460,12 @@ int CUDARTAPI cudaLaunchKernel(const void *func, bs_dim3 gridDim, bs_dim3 blockD
     a.shared_mem_bytes = (uint64_t)sharedMem;
     a.stream_handle = (uint64_t)(uintptr_t)stream;
     a.args_ptr = (uint64_t)(uintptr_t)args;
+    void *owners[CUDART_MAX_WATCH_SURF];
+    if (g_live_count) a.watch_count = live_watch_surfaces(a.watch_surf, owners);
     unix_call(CUDART_UNIX_LAUNCH_KERNEL, &a);
+    for (unsigned int i = 0; i < a.watch_count; ++i) {
+        if (a.watch_hit & (1u << i)) live_mark_dirty(owners[i]);
+    }
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
@@ -572,6 +587,7 @@ int CUDARTAPI cudaMemcpy(void *dst, const void *src, size_t count, int kind) {
     if (!dst || !src) return set_last_err(1);
     CudartMemcpyArgs a = { (uint64_t)(uintptr_t)dst, (uint64_t)(uintptr_t)src, (uint64_t)count, 0, kind, 0, 0, 0 };
     unix_call(CUDART_UNIX_MEMCPY, &a);
+    live_upload_dirty(0);
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
@@ -588,6 +604,7 @@ int CUDARTAPI cudaMemcpy2D(void *dst, size_t dpitch, const void *src, size_t spi
     if (!dst || !src) return set_last_err(1);
     CudartMemcpy2DArgs a = { (uint64_t)(uintptr_t)dst, dpitch, (uint64_t)(uintptr_t)src, spitch, width, height, 0, kind, 0, 0, 0 };
     unix_call(CUDART_UNIX_MEMCPY_2D, &a);
+    live_upload_dirty(0);
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
@@ -661,6 +678,7 @@ int CUDARTAPI cudaStreamDestroy(void *stream) {
 int CUDARTAPI cudaStreamSynchronize(void *stream) {
     CudartStreamArgs a = { (uint64_t)(uintptr_t)stream, 0, 0 };
     unix_call(CUDART_UNIX_STREAM_SYNC, &a);
+    live_upload_dirty(0);
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
@@ -704,6 +722,7 @@ int CUDARTAPI cudaEventSynchronize(void *event) {
     if (!event) return set_last_err(400);
     CudartEventArgs a = { (uint64_t)(uintptr_t)event, 0, 0, 0 };
     unix_call(CUDART_UNIX_EVENT_SYNC, &a);
+    live_upload_dirty(0);
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
@@ -794,6 +813,7 @@ int CUDARTAPI cudaMemcpyToArray(void *dst, size_t wOffset, size_t hOffset, const
     if (!dst || !src) return set_last_err(1);
     CudartArrayCopyArgs a = { (uint64_t)(uintptr_t)dst, wOffset, hOffset, (uint64_t)(uintptr_t)src, count, count, 1, 0, kind, 0, 0, 0 };
     unix_call(CUDART_UNIX_MEMCPY_TO_ARRAY, &a);
+    if (!a.cuda_err) live_array_written(dst);
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
@@ -801,6 +821,7 @@ int CUDARTAPI cudaMemcpy2DToArray(void *dst, size_t wOffset, size_t hOffset, con
     if (!dst || !src) return set_last_err(1);
     CudartArrayCopyArgs a = { (uint64_t)(uintptr_t)dst, wOffset, hOffset, (uint64_t)(uintptr_t)src, spitch, width, height, 0, kind, 0, 0, 0 };
     unix_call(CUDART_UNIX_MEMCPY_2D_ARRAY, &a);
+    if (!a.cuda_err) live_array_written(dst);
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
@@ -808,6 +829,7 @@ int CUDARTAPI cudaMemcpy2DToArrayAsync(void *dst, size_t wOffset, size_t hOffset
     if (!dst || !src) return set_last_err(1);
     CudartArrayCopyArgs a = { (uint64_t)(uintptr_t)dst, wOffset, hOffset, (uint64_t)(uintptr_t)src, spitch, width, height, (uint64_t)(uintptr_t)stream, kind, 1, 0, 0 };
     unix_call(CUDART_UNIX_MEMCPY_2D_ARRAY, &a);
+    if (!a.cuda_err) live_array_written(dst);
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
@@ -817,12 +839,14 @@ int CUDARTAPI cudaCreateSurfaceObject(uint64_t *pSurfObject, const bs_cudaResour
     CudartSurfaceCreateArgs a = { arr, 0, pResDesc->resType, 0 };
     unix_call(CUDART_UNIX_SURFACE_CREATE, &a);
     *pSurfObject = a.surf_handle;
+    if (!a.cuda_err && arr) live_surface_created((void *)(uintptr_t)arr, a.surf_handle);
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
 int CUDARTAPI cudaDestroySurfaceObject(uint64_t surfObject) {
     if (!surfObject) return 0;
     CudartSurfaceDestroyArgs a = { surfObject, 0, 0 };
+    live_surface_destroyed(surfObject);
     unix_call(CUDART_UNIX_SURFACE_DESTROY, &a);
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
@@ -1032,7 +1056,168 @@ typedef struct GraphicsRes {
     unsigned int gl_type;
     void *array_cpu_ptr;
     bs_cudaChannelFormatDesc chan_desc;
+    void *glrc;                 /* GL context current at registration */
+    volatile LONG dirty;        /* written by CUDA since the last copy into the texture */
+    DWORD dirty_tid;            /* thread that wrote it */
+    uint64_t surfs[4];          /* surface objects created on the array while it is mapped */
 } GraphicsRes;
+
+/* Copies the array into its GL texture. The calling thread must have the texture's context current. */
+static void gl_upload_image(GraphicsRes *gr) {
+    int prev_tex = 0, prev_align = 4, prev_row_len = 0, prev_unpack_buf = 0;
+    g_gl.glGetIntegerv(gl_tex_binding_pname(gr->gl_target), &prev_tex);
+    g_gl.glGetIntegerv(BS_GL_UNPACK_ALIGNMENT, &prev_align);
+    g_gl.glGetIntegerv(BS_GL_UNPACK_ROW_LENGTH, &prev_row_len);
+    if (ensure_gl_buffer_procs()) {
+        g_gl.glGetIntegerv(BS_GL_PIXEL_UNPACK_BUFFER_BINDING, &prev_unpack_buf);
+        if (prev_unpack_buf != 0) g_gl.glBindBuffer(BS_GL_PIXEL_UNPACK_BUFFER, 0);
+    }
+    g_gl.glPixelStorei(BS_GL_UNPACK_ALIGNMENT, 1);
+    g_gl.glPixelStorei(BS_GL_UNPACK_ROW_LENGTH, 0);
+    g_gl.glBindTexture(gr->gl_target, gr->gl_id);
+    g_gl.glTexSubImage2D(gr->gl_target, 0, 0, 0, gr->width, gr->height,
+                         gr->gl_format, gr->gl_type, gr->array_cpu_ptr);
+    g_gl.glBindTexture(gr->gl_target, (unsigned int)prev_tex);
+    g_gl.glPixelStorei(BS_GL_UNPACK_ALIGNMENT, prev_align);
+    g_gl.glPixelStorei(BS_GL_UNPACK_ROW_LENGTH, prev_row_len);
+    if (prev_unpack_buf != 0 && g_gl.glBindBuffer) {
+        g_gl.glBindBuffer(BS_GL_PIXEL_UNPACK_BUFFER, (unsigned int)prev_unpack_buf);
+    }
+}
+
+/* Live images. Real CUDA shares memory with a mapped GL texture, and Bambu Scan's live laser view relies on
+ * it: SceneRenderer maps its textures once and never unmaps them while embroidery.dll writes them every
+ * frame. Our arrays are separate memory, so each write to a mapped image is tracked here and copied into the
+ * texture at the next synchronization point on the thread that owns the texture's GL context. */
+#define MAX_LIVE_IMAGES 8
+static GraphicsRes *g_live[MAX_LIVE_IMAGES];
+static SRWLOCK g_live_lock = SRWLOCK_INIT;
+static volatile LONG g_live_dirty;
+
+static void live_trace_no_context(void) {
+    static volatile LONG said;
+    char on[2];
+    if (!GetEnvironmentVariableA("BAMBUSCAN_CUDA_TRACE", on, sizeof(on))) return;
+    if (InterlockedExchange(&said, 1)) return;
+    static const char msg[] = "[cudart] mapped GL image written, but this thread does not have its GL context current\n";
+    DWORD n;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, sizeof(msg) - 1, &n, NULL);
+}
+
+static void live_add(GraphicsRes *gr) {
+    AcquireSRWLockExclusive(&g_live_lock);
+    for (int i = 0; i < MAX_LIVE_IMAGES; ++i) {
+        if (!g_live[i]) { g_live[i] = gr; InterlockedIncrement(&g_live_count); break; }
+    }
+    ReleaseSRWLockExclusive(&g_live_lock);
+}
+
+static void live_remove(GraphicsRes *gr) {
+    AcquireSRWLockExclusive(&g_live_lock);
+    for (int i = 0; i < MAX_LIVE_IMAGES; ++i) {
+        if (g_live[i] == gr) { g_live[i] = NULL; InterlockedDecrement(&g_live_count); }
+    }
+    memset(gr->surfs, 0, sizeof(gr->surfs));
+    gr->dirty = 0;
+    ReleaseSRWLockExclusive(&g_live_lock);
+}
+
+static unsigned int live_watch_surfaces(uint64_t *surfs, void **owners) {
+    unsigned int n = 0;
+    AcquireSRWLockShared(&g_live_lock);
+    for (int i = 0; i < MAX_LIVE_IMAGES; ++i) {
+        for (int k = 0; g_live[i] && k < 4; ++k) {
+            if (g_live[i]->surfs[k] && n < CUDART_MAX_WATCH_SURF) {
+                surfs[n] = g_live[i]->surfs[k];
+                owners[n++] = g_live[i];
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_live_lock);
+    return n;
+}
+
+static void live_mark_dirty(void *owner) {
+    AcquireSRWLockShared(&g_live_lock);
+    for (int i = 0; i < MAX_LIVE_IMAGES; ++i) {
+        if (g_live[i] == owner) {
+            g_live[i]->dirty_tid = GetCurrentThreadId();
+            InterlockedExchange(&g_live[i]->dirty, 1);
+            InterlockedExchange(&g_live_dirty, 1);
+        }
+    }
+    ReleaseSRWLockShared(&g_live_lock);
+}
+
+static void live_array_written(void *array) {
+    if (!g_live_count) return;
+    AcquireSRWLockShared(&g_live_lock);
+    for (int i = 0; i < MAX_LIVE_IMAGES; ++i) {
+        if (g_live[i] && g_live[i]->array == array) {
+            g_live[i]->dirty_tid = GetCurrentThreadId();
+            InterlockedExchange(&g_live[i]->dirty, 1);
+            InterlockedExchange(&g_live_dirty, 1);
+        }
+    }
+    ReleaseSRWLockShared(&g_live_lock);
+    live_upload_dirty(0);
+}
+
+static void live_surface_created(void *array, uint64_t surf) {
+    if (!g_live_count) return;
+    AcquireSRWLockExclusive(&g_live_lock);
+    for (int i = 0; i < MAX_LIVE_IMAGES; ++i) {
+        if (g_live[i] && g_live[i]->array == array) {
+            int empty = -1, exists = 0;
+            for (int k = 0; k < 4; ++k) {
+                if (g_live[i]->surfs[k] == surf) { exists = 1; break; }
+                if (!g_live[i]->surfs[k] && empty < 0) empty = k;
+            }
+            if (!exists) g_live[i]->surfs[empty >= 0 ? empty : 3] = surf;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_live_lock);
+}
+
+static void live_surface_destroyed(uint64_t surf) {
+    if (!g_live_count) return;
+    AcquireSRWLockExclusive(&g_live_lock);
+    for (int i = 0; i < MAX_LIVE_IMAGES; ++i) {
+        for (int k = 0; g_live[i] && k < 4; ++k) {
+            if (g_live[i]->surfs[k] == surf) g_live[i]->surfs[k] = 0;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_live_lock);
+}
+
+static void live_upload_dirty(int already_synced) {
+    if (!g_live_dirty) return;
+    if (!InterlockedExchange(&g_live_dirty, 0)) return;
+    void *ctx = ensure_gl_core() ? g_gl.wglGetCurrentContext() : NULL;
+    GraphicsRes *todo[MAX_LIVE_IMAGES];
+    int n = 0, left = 0, stuck = 0;
+    AcquireSRWLockShared(&g_live_lock);
+    for (int i = 0; i < MAX_LIVE_IMAGES; ++i) {
+        if (!g_live[i] || !g_live[i]->dirty) continue;
+        if (ctx && g_live[i]->glrc == ctx) {
+            if (InterlockedExchange(&g_live[i]->dirty, 0)) todo[n++] = g_live[i];
+        } else {
+            left = 1;
+            /* The writer itself reached a sync point without the context: nothing will upload this image */
+            if (g_live[i]->dirty_tid == GetCurrentThreadId()) stuck = 1;
+        }
+    }
+    ReleaseSRWLockShared(&g_live_lock);
+    if (left) InterlockedExchange(&g_live_dirty, 1);
+    if (stuck) live_trace_no_context();
+    if (!n) return;
+    /* Images are only unmapped or unregistered on this thread, so the pointers stay valid without the lock */
+    if (!already_synced) {
+        CudartStreamArgs a = {0, 0, 0};
+        unix_call(CUDART_UNIX_DEVICE_SYNC, &a);  /* the kernel that wrote the image may still be queued */
+    }
+    for (int i = 0; i < n; ++i) gl_upload_image(todo[i]);
+}
 
 int CUDARTAPI cudaGraphicsGLRegisterImage(void **resource, unsigned int image, unsigned int target, unsigned int flags) {
     if (!resource) return set_last_err(1);
@@ -1076,6 +1261,7 @@ int CUDARTAPI cudaGraphicsGLRegisterImage(void **resource, unsigned int image, u
     }
 
     gr->is_buffer = 0;
+    gr->glrc = ensure_gl_core() ? g_gl.wglGetCurrentContext() : NULL;
     gr->gl_id = image;
     gr->gl_target = tex_target;
     gr->reg_flags = flags;
@@ -1121,6 +1307,7 @@ int CUDARTAPI cudaGraphicsGLRegisterBuffer(void **resource, unsigned int buffer,
 int CUDARTAPI cudaGraphicsUnregisterResource(void *resource) {
     if (!resource) return 0;
     GraphicsRes *gr = (GraphicsRes *)resource;
+    live_remove(gr);
     if (gr->array) cudaFreeArray(gr->array);
     if (gr->dev_ptr) cudaFree(gr->dev_ptr);
     HeapFree(GetProcessHeap(), 0, gr);
@@ -1164,6 +1351,10 @@ int CUDARTAPI cudaGraphicsMapResources(int count, void **resources, void *stream
                 g_gl.glBindBuffer(BS_GL_ARRAY_BUFFER, (unsigned int)prev_buf);
             }
         }
+        if (!gr->is_buffer && !(gr->reg_flags & 1u /* ReadOnly */) && gr->glrc && gr->gl_id && gr->array_cpu_ptr) {
+            live_remove(gr);
+            live_add(gr);
+        }
     }
     return 0;
 }
@@ -1177,27 +1368,10 @@ int CUDARTAPI cudaGraphicsUnmapResources(int count, void **resources, void *stre
     for (int i = 0; i < count; ++i) {
         GraphicsRes *gr = (GraphicsRes *)resources[i];
         if (!gr) return set_last_err(400);
+        if (!gr->is_buffer) live_remove(gr);
         if (!(gr->reg_flags & 1u /* ReadOnly */) && has_gl && gr->gl_id != 0) {
             if (!gr->is_buffer && gr->array_cpu_ptr) {
-                int prev_tex = 0, prev_align = 4, prev_row_len = 0, prev_unpack_buf = 0;
-                g_gl.glGetIntegerv(gl_tex_binding_pname(gr->gl_target), &prev_tex);
-                g_gl.glGetIntegerv(BS_GL_UNPACK_ALIGNMENT, &prev_align);
-                g_gl.glGetIntegerv(BS_GL_UNPACK_ROW_LENGTH, &prev_row_len);
-                if (ensure_gl_buffer_procs()) {
-                    g_gl.glGetIntegerv(BS_GL_PIXEL_UNPACK_BUFFER_BINDING, &prev_unpack_buf);
-                    if (prev_unpack_buf != 0) g_gl.glBindBuffer(BS_GL_PIXEL_UNPACK_BUFFER, 0);
-                }
-                g_gl.glPixelStorei(BS_GL_UNPACK_ALIGNMENT, 1);
-                g_gl.glPixelStorei(BS_GL_UNPACK_ROW_LENGTH, 0);
-                g_gl.glBindTexture(gr->gl_target, gr->gl_id);
-                g_gl.glTexSubImage2D(gr->gl_target, 0, 0, 0, gr->width, gr->height,
-                                     gr->gl_format, gr->gl_type, gr->array_cpu_ptr);
-                g_gl.glBindTexture(gr->gl_target, (unsigned int)prev_tex);
-                g_gl.glPixelStorei(BS_GL_UNPACK_ALIGNMENT, prev_align);
-                g_gl.glPixelStorei(BS_GL_UNPACK_ROW_LENGTH, prev_row_len);
-                if (prev_unpack_buf != 0 && g_gl.glBindBuffer) {
-                    g_gl.glBindBuffer(BS_GL_PIXEL_UNPACK_BUFFER, (unsigned int)prev_unpack_buf);
-                }
+                gl_upload_image(gr);
             } else if (gr->is_buffer && gr->dev_ptr && ensure_gl_buffer_procs()) {
                 int prev_buf = 0;
                 g_gl.glGetIntegerv(BS_GL_ARRAY_BUFFER_BINDING, &prev_buf);

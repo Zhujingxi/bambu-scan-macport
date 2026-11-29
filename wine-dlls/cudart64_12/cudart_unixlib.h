@@ -160,6 +160,8 @@ typedef struct CudartMemcpySymbolArgs {
     int32_t  cuda_err;
 } CudartMemcpySymbolArgs;
 
+#define CUDART_MAX_WATCH_SURF 8
+
 typedef struct CudartLaunchArgs {
     uint64_t func;
     uint32_t grid_x;
@@ -172,7 +174,11 @@ typedef struct CudartLaunchArgs {
     uint64_t stream_handle;
     uint64_t args_ptr;
     int32_t  cuda_err;
-    int32_t  reserved;
+    /* in: number of watch_surf entries; out: bit i set when the kernel arguments contain watch_surf[i] */
+    uint32_t watch_count;
+    uint32_t watch_hit;
+    uint32_t reserved;
+    uint64_t watch_surf[CUDART_MAX_WATCH_SURF];
 } CudartLaunchArgs;
 
 typedef struct CudartFuncAttrsArgs {
