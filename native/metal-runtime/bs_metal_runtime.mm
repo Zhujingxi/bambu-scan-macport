@@ -892,7 +892,7 @@ static bool bs_ensure_kernel_pso_locked(BsMetalContext *ctx, BsKernel &k) {
 }
 
 static std::string bs_ptx_cache_key(BsMetalContext *ctx, const char *ptx, size_t len) {
-    return bs_sha256_hex((const uint8_t *)ptx, len, ctx->device.name.UTF8String, "bs-ptx2msl-v8");
+    return bs_sha256_hex((const uint8_t *)ptx, len, ctx->device.name.UTF8String, "bs-ptx2msl-v9");
 }
 
 // MTLCompilerService peaks at ~0.7 GB RSS per MB of MSL (7 GB for a 10.5 MB unit), so admit compiles by that estimate

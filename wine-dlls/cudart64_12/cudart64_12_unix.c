@@ -1219,6 +1219,16 @@ static int unix_launch_kernel(void *args) {
             }
         }
     }
+    /* Surface handles also travel inside by-value structs, so look at every 8-byte slot */
+    a->watch_hit = 0;
+    for (uint32_t off = 0; a->watch_count && off + 8 <= plen; off += 8) {
+        uint64_t val;
+        memcpy(&val, pbuf + off, 8);
+        for (uint32_t w = 0; w < a->watch_count && w < CUDART_MAX_WATCH_SURF; ++w) {
+            if (val == a->watch_surf[w]) a->watch_hit |= 1u << w;
+        }
+    }
+    if (a->watch_hit) CUDA_TRACE("  writes a mapped GL image (surface mask %#x)\n", a->watch_hit);
     sb->len += paligned;
     sb->op_count++;
 
