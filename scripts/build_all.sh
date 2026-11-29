@@ -12,10 +12,7 @@ ALLOW_PARTIAL="${ALLOW_PARTIAL:-0}"
 
 mkdir -p "$BIN_DIR" "$WINE_PLUGINS_DIR/x86_64-windows" "$WINE_PLUGINS_DIR/x86_64-unix"
 
-echo "==> [1/5] Generating AppIcon.icns from assets/icon.svg"
-swift "$ROOT/packaging/generate_icon.swift" "$ROOT/assets/icon.svg" "$BUILD_DIR/AppIcon.icns"
-
-echo "==> [2/5] Building Rust ptx2msl crate"
+echo "==> [1/4] Building Rust ptx2msl crate"
 if [[ -f "$ROOT/Cargo.toml" ]]; then
   if command -v cargo >/dev/null 2>&1; then
     cargo build --release --manifest-path "$ROOT/Cargo.toml"
@@ -27,7 +24,7 @@ else
   echo "SKIP: No Cargo.toml found"
 fi
 
-echo "==> [3/5] Building native arm64 engine & runtimes"
+echo "==> [2/4] Building native arm64 engine & runtimes"
 build_native_dir() {
   local dir="$1"
   if [[ -f "$dir/Makefile" ]]; then
@@ -88,7 +85,7 @@ if [[ ! -x "$BIN_DIR/bambuscan-engine" ]]; then
   fi
 fi
 
-echo "==> [4/5] Building native arm64 macos-app (BambuScanLauncher)"
+echo "==> [3/4] Building native arm64 macos-app (BambuScanLauncher)"
 swiftc -O \
   -target arm64-apple-macosx14.0 \
   -lz \
@@ -104,7 +101,7 @@ swiftc -O \
   "$ROOT/native/wlan-runtime/libbs_wlan.a"
 file "$BIN_DIR/BambuScanLauncher"
 
-echo "==> [5/5] Building Wine PE64 .dlls and Unix .so modules"
+echo "==> [4/4] Building Wine PE64 .dlls and Unix .so modules"
 if [[ -d "$ROOT/wine-dlls" ]]; then
   # Put bundled Wine bin on PATH if present so winegcc/winebuild are discovered
   WINE_CACHE_BIN="$HOME/Library/Application Support/BambuScan/BuildCache/Wine/Wine Stable.app/Contents/Resources/wine/bin"

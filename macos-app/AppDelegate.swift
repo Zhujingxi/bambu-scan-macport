@@ -113,7 +113,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             showSetupWindow()
             return
         }
-        AppIcon.applyFromInstalledApp()
         // Wine registers its own foreground Dock icon for Bambu Scan.exe; keep the launcher as a menu bar accessory so only one icon appears in the Dock.
         if NSApp.activationPolicy() != .accessory {
             NSApp.setActivationPolicy(.accessory)

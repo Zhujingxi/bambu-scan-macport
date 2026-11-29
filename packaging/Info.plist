@@ -8,8 +8,6 @@
 	<string>Bambu Scan (macport)</string>
 	<key>CFBundleExecutable</key>
 	<string>BambuScanLauncher</string>
-	<key>CFBundleIconFile</key>
-	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.github.bambus1.macport</string>
 	<key>CFBundleInfoDictionaryVersion</key>

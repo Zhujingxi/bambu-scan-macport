@@ -26,7 +26,6 @@ rm -rf "$APP_DIR" "$DMG_STAGE"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$DMG_STAGE"
 
 cp -f "$ROOT/packaging/Info.plist" "$APP_DIR/Contents/Info.plist"
-cp -f "$BUILD_DIR/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 install -m 755 "$ROOT/packaging/bambu-scan-open-studio" "$APP_DIR/Contents/Resources/"
 cp -f "$BUILD_DIR/bin/BambuScanLauncher" "$APP_DIR/Contents/MacOS/BambuScanLauncher"
 chmod 755 "$APP_DIR/Contents/MacOS/BambuScanLauncher"

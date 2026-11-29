@@ -313,7 +313,6 @@ While the app runs, `ioreg -p IOService -l -w0 -r -n "Bambu Lab S1"` shows `wine
 | `Logs/wine-init.log` | Initial `wineboot -u` Wine prefix bootstrap log |
 | `Logs/prewarm.log` | Automatic `bambuscan-ptx-compile` output if run during GUI startup |
 | `Cache/Metal/` | `bs-ptx2msl-v8` `.binarchive`, `.msl`, and `.ptxmeta-v1` shader cache files (clear via menu bar **Clear Metal Shader Cache**) |
-| `Cache/AppIcon.ico` | Locally extracted app icon from `Bambu Scan.exe` |
 | `WlanProfiles/` | Saved `WLANProfile` JSON files (`0700` directory, `0600` per-profile files) |
 | `SharedExports/` | Wine `D:\` drive (menu bar **Open Shared Exports Folder**; holds `torus_noisy.obj`, `sphere_cloud.asc`) |
 | `UserFiles/Documents/` | Wine `E:\` and `Personal` (`Shell Folders` / `User Shell Folders`), isolated from `~/Documents` |
