@@ -1,0 +1,47 @@
+name: Build installer
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: brew install mingw-w64 uv bison llvm spirv-llvm-translator libclc spirv-tools pkgconf
+
+      - name: Download Wine Stable 11.0
+        run: |
+          archive="$RUNNER_TEMP/wine-stable-11.0_1-osx64.tar.xz"
+          curl -fsSL --retry 3 -o "$archive" \
+            https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.0_1/wine-stable-11.0_1-osx64.tar.xz
+          printf '%s  %s\n' b50dc50ec7f41d58b115a6b685d4d1315ba3c797bd3aa0f49213f2703cb82388 "$archive" | shasum -a 256 -c -
+          tar -xf "$archive" -C "$RUNNER_TEMP"
+
+      - name: Build and verify disk image
+        run: |
+          export BAMBUSCAN_WINE_SRC="$RUNNER_TEMP/Wine Stable.app/Contents/Resources/wine"
+          ./scripts/build_dmg.sh
+          ./scripts/verify_clean_dist.sh
+
+      - name: Upload installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: BambuScan-macOS-arm64
+          path: dist/BambuScan-*-arm64.dmg
+          if-no-files-found: error
+          compression-level: 0
