@@ -32,7 +32,7 @@ Tested with Bambu Scan `01.00.00.50` on Apple Silicon running macOS 26.6.2.
 
 ## Install
 
-1. Download and unzip **BambuScan-macOS-arm64** from the **Artifacts** section of the **Build installer** run for your Git tag, or [build the disk image from source](#build-from-source). Open `BambuScan-0.1.0-arm64.dmg` and drag **Bambu Scan (macport).app** into `/Applications`.
+1. Download the arm64 `.dmg` from [GitHub Releases](../../releases), or [build the disk image from source](#build-from-source). Open the disk image and drag **Bambu Scan (macport).app** into `/Applications`.
 2. Because the app is not notarized, clear the quarantine flag once:
    ```bash
    xattr -dr com.apple.quarantine "/Applications/Bambu Scan (macport).app"
