@@ -16,7 +16,6 @@ final class InstallerSetupWindowController: NSWindowController {
     private let installRosettaButton = NSButton(title: "Install Rosetta 2...", target: nil, action: nil)
     private let locationValueLabel = NSTextField(labelWithString: "")
     private let locationActionButton = NSButton(title: "Grant...", target: nil, action: nil)
-    private let shaValueLabel = NSTextField(labelWithString: "Waiting for Bambu Scan Windows installer (.exe)")
     private let statusLabel = NSTextField(
         wrappingLabelWithString: "Download the official Windows installer (\(installerFileName)) from Bambu Lab, then click 'Choose Local Installer (.exe)...' to import it cleanly without executing Windows drivers."
     )
@@ -119,17 +118,17 @@ final class InstallerSetupWindowController: NSWindowController {
 
         // Status Box
         let statusBox = NSBox()
-        statusBox.title = "System & Verification Status"
+        statusBox.title = "System Status"
         statusBox.boxType = .primary
         statusBox.translatesAutoresizingMaskIntoConstraints = false
 
-        let grid = NSGridView(numberOfColumns: 3, rows: 5)
+        let grid = NSGridView(numberOfColumns: 3, rows: 4)
         grid.rowSpacing = 8
         grid.columnSpacing = 12
         grid.translatesAutoresizingMaskIntoConstraints = false
 
-        let labels = ["Architecture:", "Metal 3 GPU:", "Rosetta 2:", "Wi-Fi Location:", "Installer SHA-256:"]
-        let valueFields = [archValueLabel, metalValueLabel, rosettaValueLabel, locationValueLabel, shaValueLabel]
+        let labels = ["Architecture:", "Metal 3 GPU:", "Rosetta 2:", "Wi-Fi Location:"]
+        let valueFields = [archValueLabel, metalValueLabel, rosettaValueLabel, locationValueLabel]
         for (idx, title) in labels.enumerated() {
             let keyLabel = NSTextField(labelWithString: title)
             keyLabel.font = .systemFont(ofSize: 12, weight: .medium)
@@ -211,12 +210,6 @@ final class InstallerSetupWindowController: NSWindowController {
         buttonRow.addArrangedSubview(openDownloadPageButton)
         buttonRow.addArrangedSubview(chooseLocalButton)
         rootStack.addArrangedSubview(buttonRow)
-
-        let footnote = NSTextField(wrappingLabelWithString: "Expected SHA-256: \(NSISExtractor.expectedSHA256)")
-        footnote.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
-        footnote.textColor = .tertiaryLabelColor
-        footnote.isSelectable = true
-        rootStack.addArrangedSubview(footnote)
     }
 
     func refreshPreflightStatus() {
@@ -323,77 +316,11 @@ final class InstallerSetupWindowController: NSWindowController {
         guard let win = window else { return }
         panel.beginSheetModal(for: win) { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
-            self?.handleLocalInstallerSelection(url)
+            self?.importInstaller(at: url)
         }
     }
 
-    private func handleLocalInstallerSelection(_ url: URL) {
-        setBusy(true, message: "Verifying SHA-256 of \(url.lastPathComponent)...")
-        progressBar.isHidden = false
-        progressBar.isIndeterminate = false
-        progressBar.doubleValue = 0.0
-        shaValueLabel.stringValue = "Computing SHA-256..."
-        shaValueLabel.textColor = .secondaryLabelColor
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            do {
-                let actual = try NSISExtractor.sha256File(at: url) { frac in
-                    DispatchQueue.main.async {
-                        self?.progressBar.doubleValue = frac
-                    }
-                }
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    if actual.lowercased() == NSISExtractor.expectedSHA256 {
-                        self.shaValueLabel.stringValue = "Verified (\(Self.shortHash(actual)))"
-                        self.shaValueLabel.textColor = .systemGreen
-                        self.importInstaller(at: url, verifySHA256: true)
-                    } else {
-                        self.shaValueLabel.stringValue = "Mismatch (\(Self.shortHash(actual)))"
-                        self.shaValueLabel.textColor = .systemOrange
-                        self.confirmUnverifiedInstaller(url: url, actualHash: actual)
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self?.progressBar.isHidden = true
-                    self?.setBusy(false, message: "Failed to read installer: \(error.localizedDescription)")
-                }
-            }
-        }
-    }
-
-    private func confirmUnverifiedInstaller(url: URL, actualHash: String) {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "Installer SHA-256 Does Not Match Tested Version"
-        alert.informativeText = """
-        File: \(url.lastPathComponent)
-        Expected: \(NSISExtractor.expectedSHA256)
-        Actual:   \(actualHash)
-
-        This may be a different version of Bambu Scan or a modified file. Do you want to attempt importing it anyway?
-        """
-        alert.addButton(withTitle: "Import Anyway")
-        alert.addButton(withTitle: "Cancel")
-
-        guard let win = window else {
-            setBusy(false)
-            progressBar.isHidden = true
-            return
-        }
-        alert.beginSheetModal(for: win) { [weak self] resp in
-            guard let self else { return }
-            if resp == .alertFirstButtonReturn {
-                self.importInstaller(at: url, verifySHA256: false)
-            } else {
-                self.progressBar.isHidden = true
-                self.setBusy(false, message: "Import canceled due to SHA-256 mismatch.")
-            }
-        }
-    }
-
-    private func importInstaller(at url: URL, verifySHA256: Bool) {
+    private func importInstaller(at url: URL) {
         setBusy(true, message: "Extracting Bambu Scan application files (skipping Windows drivers)...")
         progressBar.isHidden = false
         progressBar.isIndeterminate = false
@@ -406,7 +333,7 @@ final class InstallerSetupWindowController: NSWindowController {
                 let result = try NSISExtractor.extractInstaller(
                     at: url,
                     to: destDir,
-                    verifySHA256: verifySHA256,
+                    verifySHA256: false,
                     includeFirmware: true,
                     firmwareDestDir: AppPaths.shared.programDataBambuScanDir
                 ) { prog in
@@ -440,8 +367,6 @@ final class InstallerSetupWindowController: NSWindowController {
                     guard let self else { return }
                     self.progressBar.isHidden = true
                     self.setBusy(false, message: "Extraction failed: \(error.localizedDescription)")
-                    self.shaValueLabel.stringValue = "Extraction failed"
-                    self.shaValueLabel.textColor = .systemRed
                 }
             }
         }
@@ -455,10 +380,5 @@ final class InstallerSetupWindowController: NSWindowController {
         if let message {
             statusLabel.stringValue = message
         }
-    }
-
-    private static func shortHash(_ hash: String) -> String {
-        guard hash.count > 16 else { return hash }
-        return "\(hash.prefix(8))...\(hash.suffix(8))"
     }
 }
