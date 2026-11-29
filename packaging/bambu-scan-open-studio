@@ -11,4 +11,5 @@ for model in "$@"; do
     models+=("$model")
 done
 [[ ${#models[@]} -gt 0 ]] || exit 2
-exec /usr/bin/open -b com.bambulab.bambu-studio "${models[@]}"
+studio_tmp=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)
+exec /usr/bin/open --env "TMPDIR=$studio_tmp" -b com.bambulab.bambu-studio "${models[@]}"
