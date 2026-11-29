@@ -1,6 +1,6 @@
 cask "bambu-scan" do
-  version "0.1.0"
-  sha256 :no_check # Replace with SHA-256 of BambuScan-0.1.0-arm64.dmg when publishing release
+  version "0.1.1"
+  sha256 :no_check # Replace with SHA-256 of BambuScan-0.1.1-arm64.dmg when publishing release
 
   url "https://github.com/Zhujingxi/bambu-scan-macport/releases/download/v#{version}/BambuScan-#{version}-arm64.dmg"
   name "Bambu Scan (macport)"
