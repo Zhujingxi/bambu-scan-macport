@@ -29,7 +29,6 @@ struct AppPaths: Sendable {
     let engineSocketURL: URL
     let wlanSocketURL: URL
     let enginePidFile: URL
-    let downloadsStagingDir: URL
 
     var engineSocketPath: String { engineSocketURL.path }
     var wlanSocketPath: String { wlanSocketURL.path }
@@ -60,9 +59,6 @@ struct AppPaths: Sendable {
         engineSocketURL = runDir.appendingPathComponent("engine.sock")
         wlanSocketURL = runDir.appendingPathComponent("wlan.sock")
         enginePidFile = runDir.appendingPathComponent("engine.pid")
-        downloadsStagingDir = baseDir
-            .appendingPathComponent("Cache", isDirectory: true)
-            .appendingPathComponent("Downloads", isDirectory: true)
     }
 
     var isAppInstalled: Bool {
@@ -85,7 +81,6 @@ struct AppPaths: Sendable {
             wlanProfilesDir,
             logsDir,
             runDir,
-            downloadsStagingDir,
         ]
         for dir in dirs {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)

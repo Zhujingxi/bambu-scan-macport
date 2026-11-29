@@ -24,8 +24,8 @@ Validated target configuration: **M4 Mac mini (`Mac16,10`)** with wired Ethernet
    - **Rosetta 2:** `Installed` (if missing, click **Install Rosetta 2...**, which invokes `/usr/sbin/softwareupdate --install-rosetta --agree-to-license`)
    - **Wi-Fi Location:** `Authorized` (click **Grant...** if prompted; see Section 3)
 3. Acquire and import the installer:
-   - Click **Download Official Bambu Scan Installer...**. Because `https://bambulab.com/en/download/bambu-scan` is Cloudflare-protected, when direct resolution requires browser click-through, the Setup window opens the download page in your browser and polls `~/Downloads` every 2 s for a completed `Bambu_Scan_*.exe` (>100 MiB, with no `.crdownload` or `.part` temporary files). Once downloaded, it automatically computes SHA-256 and imports it.
-   - Or, if you already downloaded `Bambu_Scan_01.00.00.50_public_win64.exe` into `~/Downloads`, either accept the auto-detected **Import & Launch** prompt or click **Choose Local Installer (.exe)...**.
+   - Download `Bambu_Scan_01.00.00.50_public_win64.exe` from `https://bambulab.com/en/download/bambu-scan` (click **Open Bambu Lab Download Page...** to open it in your browser).
+   - Click **Choose Local Installer (.exe)...** and manually select the downloaded `.exe` file. The Setup window verifies its SHA-256 and imports it (it does not download automatically or scan `~/Downloads`).
 
 ### Option B: CLI Import
 
@@ -46,7 +46,7 @@ What `NSISExtractor` does:
 
 ## 2. M4 Metal Shader Cache Pre-Warm
 
-`bambuscan-engine` and `bambuscan-ptx-compile` translate CUDA `sm_89` PTX fatbins into Metal Shading Language and cache compiled `MTLBinaryArchive` (`.binarchive`) + `.msl` files under:
+`bambuscan-engine` and `bambuscan-ptx-compile` translate CUDA `sm_89` PTX fatbins into Metal Shading Language and cache translated `.msl` source, `.ptxmeta-v1` metadata (`crates/ptx2msl/src/translation_cache.rs`), and compiled `MTLBinaryArchive` (`.binarchive`) files under:
 
 ```text
 ~/Library/Application Support/BambuScan/Cache/Metal/
@@ -56,7 +56,7 @@ The runtime cache key hashes PTX bytes, the Metal GPU device name, and cache sal
 
 ### Check Shader Preparation at GUI Startup
 
-After importing the installer, launch the app and follow `Logs/prewarm.log`. The engine creates and retains all CUDA-to-Metal pipelines before the launcher starts Wine. Startup fails if a pipeline cannot be prepared. During the session, the engine rejects any CUDA module missing from preparation.
+After importing the installer, launch the app and follow `Logs/prewarm.log`. `bambuscan-ptx-compile --app-dir ... --engine-socket ...` sends all CUDA modules to `bambuscan-engine` in parallel across worker threads bounded by system memory (up to 8 workers, 1 per 8 GiB RAM, with in-engine compile concurrency budgeted to `physicalMemory / 3`). The engine creates and retains all CUDA-to-Metal pipelines before the launcher starts Wine. Startup fails if a pipeline cannot be prepared. During the session, the engine rejects any CUDA module missing from preparation (`BAMBUSCAN_REQUIRE_PRECOMPILED=1`).
 
 To benchmark compilation and populate the persistent Metal archive cache separately, run:
 
@@ -68,9 +68,9 @@ To benchmark compilation and populate the persistent Metal archive cache separat
 
 ### Expected Compilation Scope & Timings
 
-Measured on `Apple M5 Max` (expect a comparable cold compile on M4):
-- **Cold compilation**: ~**7 minutes**, dominated by two large modules.
-- **Warm reload in the same process**: **< 1 second** (`263.36 ms` total across all `MTLBinaryArchive` reloads). A new engine process can still spend time preparing Metal libraries from source before opening the UI.
+Measured sequentially on `Apple M5 Max` (GUI startup runs modules in parallel when memory allows):
+- **Cold sequential compilation**: ~**7 minutes**, dominated by two large modules.
+- **Warm reload in the same process**: **< 1 second** (`263.36 ms` total across all `MTLBinaryArchive` reloads). Later launches reuse cached `.msl` + `.ptxmeta-v1` translations and Metal archives, though a new engine process still loads and binds pipelines before opening the UI.
 
 ---
 
@@ -136,10 +136,12 @@ Load `D:\torus_noisy.obj` and `D:\sphere_cloud.asc` inside Bambu Scan to validat
 
 `WineManager.buildWineEnvironment` sets:
 ```text
-WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree=d;mshtml=d;cudart64_12=b;rc_super_resolution=b;wlanapi=b;nvinfer_10=b;gpu_info=b;vcruntime140_threads=b;vcomp140=n,b;opengl32=n,b"
+WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree=d;mshtml=d;cudart64_12=b;rc_super_resolution=b;wlanapi=b;nvinfer_10=b;nvml=b;gpu_info=b;vcruntime140_threads=b;vcomp140=n,b;opengl32=n,b"
 ```
-- **`opengl32=n,b`**: Loads bundled Mesa `llvmpipe` (`opengl32.dll` + `libgallium_wgl.dll`, Mesa `26.3.1`, copied beside `Bambu Scan.exe` from `Contents/Resources/wine/mesa/`) for OpenGL 4.6 Core / GLSL 440–460 (`SceneRenderer` fails on macOS's OpenGL 4.1 ceiling).
-- **`vcomp140=n,b`**: Allows an optional native MSVC `vcomp140.dll` in `C:\BambuScan\` if supplied (`$INSTDIR/Bambu Scan/` itself does not ship `vcomp140.dll` because it lives inside the skipped `VC_redist.x64.exe` prerequisites). When falling back to Wine 11's builtin `vcomp140.dll`, `_vcomp_for_dynamic_init` logs `fixme:vcomp` on `0x61`/`0x62`/`0x63` flags and falls back to guided dynamic scheduling (`mode = 3`), completing `100/100` iterations on all 6 flags cleanly. Wine 11 leaves the 64-bit pair `_vcomp_for_dynamic_init_i8`/`_next_i8` as aborting stubs, and `core_grail.dll`/`post_vale.dll` call them while saving a scan (the app died with `c0000409`). `wine-dlls/vcomp140` replaces the builtin with a proxy that forwards everything to Wine's `vcomp.dll` and implements that pair on top of the 32-bit scheduler.
+- **`opengl32=n,b`**: On macOS 26+, the launcher copies GPU OpenGL from `Contents/Resources/wine/mesa-kk/` (Mesa zink on KosmicKrisp with `MESA_GL_VERSION_OVERRIDE=4.6`, `MESA_GLSL_VERSION_OVERRIDE=460`, `DYLD_LIBRARY_PATH=.../mesa-kk/vulkan`) beside `Bambu Scan.exe`. On macOS < 26 or when `BAMBUSCAN_GL=llvmpipe` is set, it falls back to stock Mesa `26.3.1` `llvmpipe` from `Contents/Resources/wine/mesa/` (`GALLIUM_DRIVER=llvmpipe`). Both modes set `mesa_glthread=false` to avoid wineserver round-trip stalls on per-point `glGet*` calls during Feature fitting. (`SceneRenderer` fails on macOS's OpenGL 4.1 ceiling.)
+- **`vcomp140=n,b`**: Allows an optional native MSVC `vcomp140.dll` in `C:\BambuScan\` if supplied (`$INSTDIR/Bambu Scan/` itself does not ship `vcomp140.dll` because it lives inside the skipped `VC_redist.x64.exe` prerequisites). The bundled builtin `wine-dlls/vcomp140` proxies to Wine's `vcomp.dll` and adds three fixes: (1) strips MSVC's `0x20` (`FLAGS_CHUNKED`) bit and clamps `chunksize=0` to `1` in `_vcomp_for_dynamic_init` so `schedule(dynamic)` executes every iteration cleanly instead of crashing `Mesh.dll`, (2) implements the 64-bit dynamic loop pair `_vcomp_for_dynamic_init_i8`/`_next_i8` (needed by `core_grail.dll`/`post_vale.dll` when saving scans) on top of Wine's 32-bit scheduler, and (3) serializes nested OpenMP regions (`omp_set_nested` is a no-op) so texture mapping doesn't oversubscribe the CPU under Rosetta.
+- **`nvml=b` & `WINE_D3D_CONFIG`**: `wine-dlls/nvml` reports NVIDIA driver `572.60` / CUDA `12.8` and host memory so startup graphics driver checks pass, while `WineManager` sets `WINE_D3D_CONFIG=VideoMemorySize=<MiB>` from Metal's `recommendedMaxWorkingSetSize` so DXGI doesn't report Wine's 1280 MiB fake card.
+- **`advapi32.dll` (`advapi3w.dll`)**: Builtin forwarding proxy (`wine-dlls/advapi32`) that normalizes `RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ` without `RRF_NOEXPAND` in `RegGetValueA/W` to match Windows 8.1+ behavior so `Superdog.dll` local soft-license activation succeeds (required for outlier detection and meshing).
 - **CUDA/Metal trace logging**: Set `BAMBUSCAN_CUDA_TRACE=1` (`wine-dlls/cudart64_12/cudart64_12_unix.c`) when launching to log kernel registration failures, launches, and batch errors to `Logs/wine.log` (and optionally `BAMBUSCAN_WINEDEBUG=...` to override the default `WINEDEBUG=-all`):
   ```bash
   BAMBUSCAN_CUDA_TRACE=1 open "dist/Bambu Scan (macport).app"
@@ -153,7 +155,7 @@ Build the Win64 diagnostic utilities into `build/tests/`:
 make -C tests/gui_harness
 ```
 
-This builds `glprobe.exe`, `vcomp_test.exe`, `wshot.exe`, and `wuia.exe`. Because the confined `WinePrefix` maps `Z:\` to empty `RestrictedRoot/`, copy helper `.exe`s inside `C:\` (for example `C:\BambuScan\` so `glprobe.exe` sits beside Mesa `opengl32.dll`/`libgallium_wgl.dll`, or `C:\windows\temp\`) and invoke them via Windows paths, then remove them and run `wineserver -k` afterward:
+This builds `glprobe.exe`, `vcomp_test.exe`, `wshot.exe`, `wuia.exe`, `threadtop.exe`, `glbench.exe`, `fboprobe.exe`, `vkfmtprobe.exe`, `dxgiprobe.exe`, `gstest.exe`, and `dirrename.exe`. Because the confined `WinePrefix` maps `Z:\` to empty `RestrictedRoot/`, copy helper `.exe`s inside `C:\` (for example `C:\BambuScan\` so `glprobe.exe` sits beside Mesa `opengl32.dll`/`libgallium_wgl.dll`, or `C:\windows\temp\`) and invoke them via Windows paths, then remove them and run `wineserver -k` afterward:
 
 ```bash
 APP_BIN="./dist/Bambu Scan (macport).app/Contents/Resources/wine/bin"
@@ -163,10 +165,10 @@ cp build/tests/{glprobe,vcomp_test}.exe "$C_APP/"
 export WINEPREFIX="$HOME/Library/Application Support/BambuScan/WinePrefix"
 export WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree=d;mshtml=d;vcomp140=n,b;opengl32=n,b"
 
-# 1. Verify Mesa llvmpipe OpenGL 4.6 + GLSL 440/460 compilation
+# 1. Verify Mesa OpenGL 4.6 + GLSL 440/460 compilation
 (cd "$C_APP" && "$APP_BIN/wine" 'C:\BambuScan\glprobe.exe')
 
-# 2. Verify vcomp140 OpenMP dynamic-loop flags (0x42, 0x62, 0x41, 0x61, 0x43, 0x63 -> 100/100), 32- and 64-bit
+# 2. Verify vcomp140 OpenMP dynamic-loop flags, 64-bit _i8 loops, and serialized nesting
 (cd "$C_APP" && "$APP_BIN/wine" 'C:\BambuScan\vcomp_test.exe')
 
 rm -f "$C_APP/glprobe.exe" "$C_APP/vcomp_test.exe"
@@ -177,16 +179,26 @@ For headless GUI inspection and driving Qt windows while `Bambu Scan.exe` is run
 - **`wshot.exe`**: Capture Wine window or full virtual desktop to BMP:
   - `build/tests/wshot.exe --list` — list visible titled top-level windows
   - `build/tests/wshot.exe /tmp/bambu_screen.bmp [title-substring]` — capture matching window (or entire virtual desktop if omitted)
-- **`wuia.exe`**: Inspect and drive Qt UI via Wine UI Automation:
+- **`wuia.exe`**: Inspect and drive Qt UI via Wine UI Automation and posted Win32 input:
   - `build/tests/wuia.exe windows` — list all top-level windows (`HWND`, PID, visibility, class, rect)
   - `build/tests/wuia.exe dump [depth]` — dump UIA element tree across visible windows
   - `build/tests/wuia.exe children <hwnd-hex>` — inspect native Win32 dialog controls and combo-box items
-  - `build/tests/wuia.exe invoke <name>` — invoke/click first element matching `<name>`
-  - `build/tests/wuia.exe cmd <hwnd-hex> <id>` / `settext <hwnd-hex> <s>` / `pclick <x> <y>` / `pkey <hwnd-hex> <vk-hex>` / `close <hwnd-hex>`
+  - `build/tests/wuia.exe invoke <name>` / `pinvoke <name>` — invoke/click first element matching `<name>` (UIA or posted click)
+  - `build/tests/wuia.exe cmd <hwnd-hex> <id>` / `settext <hwnd-hex> <s>` / `move <hwnd-hex> <x> <y> <w> <h>` / `close <hwnd-hex>`
+  - `build/tests/wuia.exe click <x> <y>` / `pclick <x> <y>` / `pdrag <x1> <y1> <x2> <y2>` / `phover <x> <y>` / `cursor` / `type <s>` / `key <vk-hex>` / `pkey <hwnd-hex> <vk-hex>`
 
-You can also run the standalone Wine CUDA compute harness independently:
+Additional standalone test harnesses and utilities:
 ```bash
+# Wine CUDA compute harness (normal and precompiled-only modes)
 ./tests/cudart_harness/run_wine_test.sh
+./tests/cudart_harness/run_wine_test.sh --precompiled
+
+# Launcher CLI, socket handshake, Studio handoff, and reset regression tests
+python3 tests/launcher_test.py "./dist/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher"
+
+# Optional reversible toggle for Bambu Scan's startup performance dialog in the local Wine install
+python3 tools/suppress_performance_popup.py          # suppress
+python3 tools/suppress_performance_popup.py --restore # restore
 ```
 
 ---
@@ -213,7 +225,7 @@ netstat -rn -f inet
 
 Checkpoints:
 1. Keep **Ethernet (`en0`)** and **Wi-Fi (`en1`)** on **non-overlapping IPv4 subnets**. If `en0` and `en1` share a subnet with the scanner or collide on default routes, scanner packets may egress `en0` instead of `en1`.
-2. Ensure Wi-Fi (`en1`) is powered on (`networksetup -setairportpower en1 on`) and ready to join the S1's dedicated `BAMBU_*` AP while `en0` retains general LAN/internet connectivity if needed. (See [docs/SCAN_DEVICE_AUDIT.md](SCAN_DEVICE_AUDIT.md) for full `scan_device.dll` / `sss_io.dll` UDP `32001`–`32004` + `bind(local_ip)` TCP socket details.)
+2. Ensure Wi-Fi (`en1`) is powered on (`networksetup -setairportpower en1 on`) and ready to join the S1's dedicated `BAMBU_*` AP while `en0` retains general LAN/internet connectivity if needed.
 3. Confirm `wlanapi.dll` GUID matching works cleanly across both NICs:
    - `native/wlan-runtime/bs_wlan.m` populates `bsd_name` (`en1`), `description` (`Apple CoreWLAN Wi-Fi (en1) [<MAC>]`), and `hw_mac` (`hw_mac_valid = 1`).
    - `wine-dlls/wlanapi/wlanapi.c` (`resolve_iphlpapi_guid`) matches `hw_mac` against `IPHLPAPI!GetAdaptersAddresses` `PhysicalAddress` (priority 1, falling back to `bsd_name` vs. `FriendlyName`/`Description`, then `IF_TYPE_IEEE80211`) and records the Win32 `GUID` ↔ CoreWLAN `unix_guid` mapping so `scan_device.dll` (`WifiManger::GetAllWlanInterfaces`) gets the right adapter IPv4 address.
@@ -300,13 +312,15 @@ While the app runs, `ioreg -p IOService -l -w0 -r -n "Bambu Lab S1"` shows `wine
 | `Logs/wine.log` | `Bambu Scan.exe` Wine stdout/stderr (`[cudart]` trace lines when `BAMBUSCAN_CUDA_TRACE=1`; `WINEDEBUG` via `BAMBUSCAN_WINEDEBUG`) |
 | `Logs/wine-init.log` | Initial `wineboot -u` Wine prefix bootstrap log |
 | `Logs/prewarm.log` | Automatic `bambuscan-ptx-compile` output if run during GUI startup |
-| `Cache/Metal/` | `bs-ptx2msl-v8` `.binarchive` and `.msl` shader cache files (clear via menu bar **Clear Metal Shader Cache**) |
+| `Cache/Metal/` | `bs-ptx2msl-v8` `.binarchive`, `.msl`, and `.ptxmeta-v1` shader cache files (clear via menu bar **Clear Metal Shader Cache**) |
+| `Cache/AppIcon.ico` | Locally extracted app icon from `Bambu Scan.exe` |
 | `WlanProfiles/` | Saved `WLANProfile` JSON files (`0700` directory, `0600` per-profile files) |
 | `SharedExports/` | Wine `D:\` drive (menu bar **Open Shared Exports Folder**; holds `torus_noisy.obj`, `sphere_cloud.asc`) |
 | `UserFiles/Documents/` | Wine `E:\` and `Personal` (`Shell Folders` / `User Shell Folders`), isolated from `~/Documents` |
 | `RestrictedRoot/` | Wine `Z:\` drive (enforced strictly empty) |
 | `Run/` | Unix IPC sockets and PIDs: `wlan.sock` (in-process `BambuScanLauncher` CoreWLAN server), `engine.sock`, `engine.pid` |
-| `WinePrefix/drive_c/BambuScan/` | Extracted Bambu Scan PE64 binaries + copied Mesa `opengl32.dll` and `libgallium_wgl.dll` |
+| `WinePrefix/drive_c/BambuScan/` | Extracted Bambu Scan PE64 binaries + copied Mesa `opengl32.dll` and `libgallium_wgl.dll` (`mesa-kk/` on macOS 26+, `mesa/` fallback) |
+| `WinePrefix/drive_c/Program Files/Bambu Studio/` | `bambu-studio.exe` symlink to `packaging/bambu-scan-open-studio` when native macOS Bambu Studio is installed |
 | `WinePrefix/drive_c/ProgramData/BambuScan/` | Extracted offline OTA firmware archives (`$COMMONAPPDATA/BambuScan`) |
 
 ### Clean Reset (If Needed)

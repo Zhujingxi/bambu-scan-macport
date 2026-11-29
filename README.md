@@ -1,12 +1,12 @@
 # Bambu Scan (macport)
 
-Run Bambu Lab's Windows **Bambu Scan** 3D scanner software on Apple Silicon Macs. The wrapper uses Wine to run the user-installed Windows app and bridges CUDA compute and Wi-Fi to macOS.
+Run Bambu Lab's Windows **Bambu Scan** 3D scanner software on Apple Silicon Macs. The wrapper uses Wine to run the user-installed Windows app and bridges CUDA compute, USB, and Wi-Fi to macOS.
 
 > [!WARNING]
 > **This is an unofficial community project. It is not affiliated with, endorsed by or supported by Bambu Lab.**
 > Don't report problems with this port to Bambu Lab support. Open an [issue here](https://github.com/Zhujingxi/bambu-scan-macport/issues) instead.
 
-The wrapper's source and distribution contain the macOS launcher and compatibility code. On first launch, supply the official Windows installer or download it from Bambu Lab. The wrapper imports it into your local Wine prefix under `~/Library/Application Support/BambuScan/`.
+The wrapper's source and distribution contain the macOS launcher and compatibility code. On first launch, download the official Windows installer from Bambu Lab and select it in the setup window. The wrapper imports it into your local Wine prefix under `~/Library/Application Support/BambuScan/`.
 
 ## What works
 
@@ -17,16 +17,17 @@ Tested with Bambu Scan `01.00.00.50` on Apple Silicon (macOS 14+).
 | App UI and 3D viewport (OpenGL 4.6 via Mesa zink on the GPU on macOS 26+, llvmpipe on the CPU before that) | ✅ |
 | CUDA compute on Metal 3 (fusion, meshing, calibration) | ✅ |
 | Texture restoration and super-resolution on Metal | ✅ |
+| Direct USB 3.0/3.1 connection (Bambu Lab S1 `39ED:0004`, SuperSpeed 5 Gb/s) | ✅ |
 | Connecting over the scanner's Wi-Fi hotspot | ✅ |
-| Saving and exporting projects | ✅ |
-| Direct USB 3.0 connection | ❌ not supported (use Wi-Fi) |
+| Account sign-in (`bambu-scan://` OAuth callback) | ✅ |
+| Saving, exporting projects, and **Export to Bambu Studio** | ✅ |
 | Intel Macs | ❌ not supported |
 
 ## Requirements
 
-- Apple Silicon Mac (`arm64`) with macOS 14.0 (Sonoma) or later
+- Apple Silicon Mac (`arm64`) with macOS 14.0 (Sonoma) or later (macOS 26+ for GPU 3D viewport via KosmicKrisp)
 - **Rosetta 2** (the setup window can install it for you)
-- **Location Services** and **Local Network** access for Wi-Fi
+- **Location Services** and **Local Network** access for Wi-Fi scanning
 - About 4 GB of free disk space
 
 ## Install
@@ -36,8 +37,8 @@ Tested with Bambu Scan `01.00.00.50` on Apple Silicon (macOS 14+).
    ```bash
    xattr -dr com.apple.quarantine "/Applications/Bambu Scan (macport).app"
    ```
-3. Open **Bambu Scan**. On first launch, the setup wizard lets you download `Bambu_Scan_01.00.00.50_public_win64.exe` from Bambu Lab or pick a local copy (a file in `~/Downloads` is detected automatically).
-4. Allow **Location** and **Local Network** access when macOS asks, then connect to the scanner over Wi-Fi.
+3. Open **Bambu Scan (macport)**. On first launch, the setup wizard links to Bambu Lab's download page for `Bambu_Scan_01.00.00.50_public_win64.exe`; download it in your browser, then click **Choose Local Installer (.exe)...** to select and import it.
+4. Allow **Location** and **Local Network** access when macOS asks (for Wi-Fi), then connect to the scanner over USB or Wi-Fi.
 
 Exports saved to `D:\` appear in `~/Library/Application Support/BambuScan/SharedExports/`. Files explicitly saved to `E:\` appear in `~/Library/Application Support/BambuScan/UserFiles/Documents/`. To find projects created from **My project**, also check `~/Library/Application Support/BambuScan/WinePrefix/drive_c/users/<username>/Documents/BambuScan/Projects/`. Each project has a `project.bspr` and companion scan data. Back up its entire directory.
 
@@ -45,7 +46,7 @@ Exports saved to `D:\` appear in `~/Library/Application Support/BambuScan/Shared
 
 ## Usage
 
-Normally you just open **Bambu Scan** from `/Applications`. The menu bar icon opens the exports folder, logs folder, shader cache reset, and app data reset.
+Normally you just open **Bambu Scan (macport)** from `/Applications`. Once `Bambu Scan.exe` launches, the wrapper runs as a menu bar accessory so there is no duplicate Dock icon. The menu bar icon opens the exports folder, logs folder, Wi-Fi Location status, shader cache reset, and app data reset.
 
 ### Check that everything works
 
@@ -85,8 +86,9 @@ Run `--headless-smoke` first. Logs are in `~/Library/Application Support/BambuSc
 | --- | --- |
 | macOS says **Bambu Scan** is damaged or can't be opened | Run `xattr -dr com.apple.quarantine "/Applications/Bambu Scan (macport).app"`. |
 | Rosetta 2 is missing | Click **Install Rosetta 2...** in the setup window, or run `softwareupdate --install-rosetta --agree-to-license`. |
-| Menu bar shows **Preparing CUDA shaders…** | The wrapper prepares shaders before opening the scan UI. An empty cache can take more than 10 minutes to build. Later launches reuse the translated shader source and Metal archives. Follow `Logs/prewarm.log` for progress. |
-| Wi-Fi scan shows no networks or blank SSIDs | Enable **Location Services** for **Bambu Scan** in **System Settings → Privacy & Security → Location Services**. |
+| Menu bar shows **Preparing CUDA shaders…** | The wrapper precompiles shaders in parallel (bounded by available memory) before opening the scan UI. An empty cache can take several minutes to build. Later launches reuse cached `.msl` source, `.ptxmeta-v1` metadata, and Metal `.binarchive` files. Follow `Logs/prewarm.log` for progress. |
+| Scanner is not detected over USB | Only one process can claim the S1 USB device at a time: quit other USB tools first, then check with `tests/usb_harness` (see [docs/HARDWARE_TEST_CHECKLIST.md](docs/HARDWARE_TEST_CHECKLIST.md)). |
+| Wi-Fi scan shows no networks or blank SSIDs | Enable **Location Services** for **Bambu Scan (macport)** in **System Settings → Privacy & Security → Location Services**. |
 | Internet drops while connected to the scanner | Expected: Wi-Fi is joined to the scanner's hotspot. Use wired Ethernet if you need both. |
 | Shader errors after a macOS update | Click **Clear Metal Shader Cache** in the menu bar and relaunch. |
 | 3D view draws wrongly or crashes on the GPU | Start with CPU rendering: `open --env BAMBUSCAN_GL=llvmpipe "/Applications/Bambu Scan (macport).app"`. |
@@ -97,14 +99,16 @@ You need an Apple Silicon Mac (macOS 14+) with Xcode Command Line Tools, [Rust](
 
 ```bash
 # Build all components and package dist/BambuScan-0.1.0-arm64.dmg
+# (runs scripts/build_all.sh internally)
 ./scripts/build_dmg.sh
 
 # Check the source paths, app bundle, and disk image before distribution
 ./scripts/verify_clean_dist.sh
 
-# Run compiler tests and headless smoke check
+# Run compiler tests, headless smoke check, and launcher regression tests
 cargo test
 "./dist/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher" --headless-smoke
+python3 tests/launcher_test.py "./dist/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher"
 ```
 
 ## What this repo does
@@ -113,15 +117,18 @@ Bambu Scan doesn't work on macOS under plain Wine. This repo fixes each problem:
 
 | Problem under Wine on macOS | What this repo does | Code |
 | --- | --- | --- |
-| Setting up Wine, Rosetta 2 and the app by hand | First-run wizard imports the official installer into an isolated Wine prefix | [`macos-app/`](macos-app/) |
-| No NVIDIA GPU or CUDA 12 on Apple Silicon | Translates CUDA PTX kernels to Metal 3 (`ptx2msl`) and bridges `cudart64_12.dll` to a native arm64 Metal engine | [`crates/ptx2msl/`](crates/ptx2msl/), [`native/metal-runtime/`](native/metal-runtime/), [`wine-dlls/cudart64_12/`](wine-dlls/cudart64_12/) |
+| Setting up Wine, Rosetta 2, OAuth login, and Studio handoff by hand | First-run wizard imports the official installer into an isolated Wine prefix, runs as an `LSUIElement` menu bar accessory to avoid a duplicate Dock icon, extracts the app icon locally from `Bambu Scan.exe`, forwards `bambu-scan://` OAuth callbacks, and hands off **Export to Bambu Studio** to native macOS Bambu Studio | [`macos-app/`](macos-app/), [`packaging/bambu-scan-open-studio`](packaging/bambu-scan-open-studio) |
+| No NVIDIA GPU or CUDA 12 on Apple Silicon | Translates CUDA PTX kernels to Metal 3 (`ptx2msl`, with on-disk translation cache), precompiles modules in parallel bounded by memory, and bridges `cudart64_12.dll` to a native arm64 Metal engine | [`crates/ptx2msl/`](crates/ptx2msl/), [`native/metal-runtime/`](native/metal-runtime/), [`native/engine/`](native/engine/), [`wine-dlls/cudart64_12/`](wine-dlls/cudart64_12/) |
 | Texture restoration and super-resolution require TensorRT | Native Metal/MPS replacement behind `rc_super_resolution.dll` and a `nvinfer_10.dll` stub | [`native/sr-runtime/`](native/sr-runtime/), [`wine-dlls/rc_super_resolution/`](wine-dlls/rc_super_resolution/), [`wine-dlls/nvinfer_10/`](wine-dlls/nvinfer_10/) |
-| macOS OpenGL stops at 4.1, but the 3D viewport needs 4.6 | On macOS 26+, bundles Mesa zink (GL on Vulkan) and Mesa's KosmicKrisp Vulkan driver (Vulkan on Metal 4, with geometry shaders), both built from a pinned Mesa commit (plus a small generic KosmicKrisp fix for apps with more than 32 GL windows), so the viewport renders on the GPU; KosmicKrisp is selected for Wine at launch through a small `libMoltenVK.dylib` shim, leaving Wine's MoltenVK untouched. Stock Mesa llvmpipe stays as the CPU fallback on older macOS and with `BAMBUSCAN_GL=llvmpipe` | [`wine-dlls/mesa-kk`](wine-dlls/mesa-kk/Makefile), [`scripts/build_dmg.sh`](scripts/build_dmg.sh), [`packaging/MESA_NOTICE.txt`](packaging/MESA_NOTICE.txt) |
-| The app can't control Wi-Fi to join the scanner's hotspot | Replacement `wlanapi.dll` bridged to macOS CoreWLAN | [`wine-dlls/wlanapi/`](wine-dlls/wlanapi/), [`native/wlan-runtime/`](native/wlan-runtime/) |
-| VRAM check fails on Unified Memory | Replacement `gpu_info.dll` reporting Unified Memory capacity | [`wine-dlls/gpu_info/`](wine-dlls/gpu_info/) |
+| macOS OpenGL stops at 4.1, but the 3D viewport needs 4.6 | On macOS 26+, bundles Mesa zink (GL on Vulkan) and Mesa's KosmicKrisp Vulkan driver (Vulkan on Metal 4, with geometry shaders) from a pinned Mesa commit with three patches (`kk-residency.patch` for >32 GL windows, `shaderimage-unsized.patch` for unsized FBO compute image textures used by the live scanner preview, and `win32-swapchain-extent.patch` to clamp Win32 swapchains to at least 1×1); selected via a `libMoltenVK.dylib` shim with `mesa_glthread=false` to avoid wineserver stalls on per-point `glGet*` calls. Stock Mesa llvmpipe stays as the CPU fallback on older macOS and with `BAMBUSCAN_GL=llvmpipe` | [`wine-dlls/mesa-kk/`](wine-dlls/mesa-kk/Makefile), [`scripts/build_dmg.sh`](scripts/build_dmg.sh), [`packaging/MESA_NOTICE.txt`](packaging/MESA_NOTICE.txt) |
+| Wired USB 3.0/3.1 scanner access fails under Wine on macOS | IOKit-backed `wineusb.sys`/`wineusb.so` bus driver exposing Bambu Lab S1 (`39ED:0004` and `807C:706D`), `winusb.dll` WinUSB API implementation, and `setupapi.dll` forwarding proxy (`setupapw.dll`) adding `SPDRP_ENUMERATOR_NAME` and `CM_Get_Parent` for libusb | [`wine-dlls/wineusb/`](wine-dlls/wineusb/), [`wine-dlls/winusb/`](wine-dlls/winusb/), [`wine-dlls/setupapi/`](wine-dlls/setupapi/) |
+| The app can't control Wi-Fi to join the scanner's hotspot | Replacement `wlanapi.dll` bridged to macOS CoreWLAN (hosted in-process inside the launcher so Location Services TCC applies to the app bundle) | [`wine-dlls/wlanapi/`](wine-dlls/wlanapi/), [`native/wlan-runtime/`](native/wlan-runtime/) |
+| GPU driver and VRAM checks fail on Apple Silicon Unified Memory | Replacement `gpu_info.dll` reporting Unified Memory capacity, `nvml.dll` stub reporting driver 572.60 / CUDA 12.8 and host memory, and `WINE_D3D_CONFIG=VideoMemorySize` derived from Metal's working set size | [`wine-dlls/gpu_info/`](wine-dlls/gpu_info/), [`wine-dlls/nvml/`](wine-dlls/nvml/), [`macos-app/WineManager.swift`](macos-app/WineManager.swift) |
+| OpenMP meshing crashes, missing 64-bit dynamic loops, and Rosetta CPU oversubscription | Forwarding `vcomp140.dll` proxy to Wine's `vcomp.dll` that strips MSVC's `0x20` chunked flag, implements `_vcomp_for_dynamic_init_i8`/`_next_i8`, and serializes nested OpenMP regions (`omp_set_nested`) | [`wine-dlls/vcomp140/`](wine-dlls/vcomp140/) |
+| Superdog soft-license activation fails under Wine 11 | Forwarding `advapi32.dll` proxy (`advapi3w.dll`) normalizing `RRF_RT_REG_SZ \| RRF_RT_REG_EXPAND_SZ` without `RRF_NOEXPAND` in `RegGetValueA/W` to match Windows 8.1+ behavior | [`wine-dlls/advapi32/`](wine-dlls/advapi32/) |
 | Missing C11 threading symbols under Wine | Minimal `vcruntime140_threads.dll` backed by Win32 primitives | [`wine-dlls/vcruntime140_threads/`](wine-dlls/vcruntime140_threads/) |
 
-The packaged Wine runtime fixes an issue that could leave an imported `.bssub` subproject empty. If you encountered this with an earlier build, reopen your original `.bssub` in the updated build and check the point or triangle count. Custom Wine builds can check directory rename support with `tests/gui_harness/dirrename.c`.
+The packaged Wine runtime applies [`tools/fix_wine_directory_sharing.py`](tools/fix_wine_directory_sharing.py) to `kernelbase.dll` to fix an issue that could leave an imported `.bssub` subproject empty. If you encountered this with an earlier build, reopen your original `.bssub` in the updated build and check the point or triangle count. Custom Wine builds can check directory rename support with [`tests/gui_harness/dirrename.c`](tests/gui_harness/dirrename.c).
 
 See the [offline functional test results](docs/OFFLINE_TEST_RESULTS.md) and the [hardware test checklist](docs/HARDWARE_TEST_CHECKLIST.md).
 
