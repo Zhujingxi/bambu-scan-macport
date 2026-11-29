@@ -15,7 +15,7 @@ Tested with Bambu Scan `01.00.00.50` on Apple Silicon running macOS 26.6.2.
 | Feature | Status |
 | --- | --- |
 | App UI and 3D viewport (OpenGL 4.6 via Mesa zink on the GPU on macOS 26+, llvmpipe on the CPU before that) | ✅ |
-| CUDA compute on Metal 3 (fusion, meshing, calibration) | ✅ |
+| CUDA compute on Metal 3 (live scan and marker preview, fusion, meshing, calibration) | ✅ |
 | Texture restoration and super-resolution on Metal | ✅ |
 | Direct USB 3.0/3.1 connection (Bambu Lab S1 `39ED:0004`, SuperSpeed 5 Gb/s) | ✅ |
 | Connecting over the scanner's Wi-Fi hotspot | ✅ |
@@ -25,23 +25,21 @@ Tested with Bambu Scan `01.00.00.50` on Apple Silicon running macOS 26.6.2.
 
 ## Requirements
 
-- Apple Silicon Mac (`arm64`). The native helpers in the tested package target **macOS 26.0**. Compatibility with macOS 14 and 15 is unverified.
+- Apple Silicon Mac (`arm64`). Prebuilt release packages target **macOS 26.0** in their native helpers (`bambuscan-engine` and `bambuscan-ptx-compile`); compatibility with macOS 14 and 15 is unverified.
 - **Rosetta 2** (the setup window can install it for you)
 - **Location Services** and **Local Network** access for Wi-Fi scanning
-- **At least 8 GB of free disk space** for the build and install, plus space for scan projects. The build outputs, installed app, Windows installer, fresh Wine prefix, and shader cache totaled **6.3 GB**, excluding build prerequisites.
+- **At least 8 GB of free disk space** (for the app, Windows installer, Wine prefix, shader cache, and build outputs if building from source), plus space for scan projects. In testing, build outputs, the installed app, Windows installer, fresh Wine prefix, and shader cache totaled **6.3 GB**, excluding build prerequisites.
 
 ## Install
 
-1. Download the arm64 `.dmg` from [GitHub Releases](../../releases), or [build the disk image from source](#build-from-source). Open the disk image and drag **Bambu Scan (macport).app** into `/Applications`.
+1. Download the arm64 `.dmg` from [GitHub Releases](https://github.com/Zhujingxi/bambu-scan-macport/releases), or [build the disk image from source](#build-from-source). Open the disk image and drag **Bambu Scan (macport).app** into `/Applications`.
 2. Because the app is not notarized, clear the quarantine flag once:
    ```bash
    xattr -dr com.apple.quarantine "/Applications/Bambu Scan (macport).app"
    ```
-3. Open **Bambu Scan (macport)**. Use the setup wizard's link to download `Bambu_Scan_01.00.00.50_public_win64.exe` in your browser, then click **Choose Local Installer (.exe)...** to import it. The download page returned a Cloudflare challenge to `curl` during testing. If you already have the exact installer, you can [import it from the command line](#import-an-installer-from-the-command-line) with SHA-256 verification.
-4. Wait for initial CUDA shader precompilation. With an empty cache, the first launch took about **6 minutes** on an Apple M5 Max, including just over **5 minutes** for 46 shader modules. `~/Library/Application Support/BambuScan/Logs/prewarm.log` can go several minutes between updates. Later launches reuse the cache.
+3. Open **Bambu Scan (macport)**. Use the setup wizard's link to download the official Windows installer (tested with `Bambu_Scan_01.00.00.50_public_win64.exe`) in your browser, then click **Choose Local Installer (.exe)...** to import it. The setup picker skips SHA-256 pinning so newer Windows releases can also be imported directly. If you already have the installer on disk, you can also [import it from the command line](#import-an-installer-from-the-command-line).
+4. Wait for initial CUDA shader precompilation. With an empty cache, the first launch takes several minutes (about **6 minutes** on an Apple M5 Max, including just over **5 minutes** for 46 shader modules); `~/Library/Application Support/BambuScan/Logs/prewarm.log` can go several minutes between updates. Later launches reuse the cache.
 5. Allow **Location** and **Local Network** access when macOS asks (for Wi-Fi), then connect to the scanner over USB or Wi-Fi.
-
-In the macOS 26.6.2 install test, the app opened and the S1 connected over USB after one automatic retry. The test used the CLI importer. Browser download, the GUI file picker, Wi-Fi, and live scanning remain unverified in this run.
 
 Exports saved to `D:\` appear in `~/Library/Application Support/BambuScan/SharedExports/`. Files explicitly saved to `E:\` appear in `~/Library/Application Support/BambuScan/UserFiles/Documents/`. To find projects created from **My project**, also check `~/Library/Application Support/BambuScan/WinePrefix/drive_c/users/<username>/Documents/BambuScan/Projects/`. Each project has a `project.bspr` and companion scan data. Back up its entire directory.
 
@@ -58,6 +56,8 @@ Normally you just open **Bambu Scan (macport)** from `/Applications`. Once `Bamb
 ```
 
 ### Import an installer from the command line
+
+Verifies the tested `01.00.00.50` SHA-256 by default (add `--no-verify` to import a different version):
 
 ```bash
 "/Applications/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher" \
@@ -116,7 +116,7 @@ cargo test
 python3 tests/launcher_test.py "./dist/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher"
 ```
 
-The DMG audit (`verify_clean_dist.sh`), `--headless-smoke`, launcher regression suite (`tests/launcher_test.py`), and USB probe passed on an Apple M5 Max running macOS 26.6.2 with existing build dependencies, Rosetta 2, and cached Wine 11.0.
+The DMG audit (`verify_clean_dist.sh`), `--headless-smoke`, launcher regression suite (`tests/launcher_test.py`), and USB probe have been verified on an Apple M5 Max running macOS 26.6.2 with Wine 11.0. Pushing a Git tag builds, audits, and publishes the arm64 `.dmg` to GitHub Releases via [`.github/workflows/build-installer.yml`](.github/workflows/build-installer.yml).
 
 ## What this repo does
 
@@ -124,8 +124,8 @@ Bambu Scan doesn't work on macOS under plain Wine. This repo fixes each problem:
 
 | Problem under Wine on macOS | What this repo does | Code |
 | --- | --- | --- |
-| Setting up Wine, Rosetta 2, OAuth login, and Studio handoff by hand | First-run wizard imports the official installer into an isolated Wine prefix, runs as an `LSUIElement` menu bar accessory to avoid a duplicate Dock icon, forwards `bambu-scan://` OAuth callbacks, and hands off **Export to Bambu Studio** to native macOS Bambu Studio | [`macos-app/`](macos-app/), [`packaging/bambu-scan-open-studio`](packaging/bambu-scan-open-studio) |
-| No NVIDIA GPU or CUDA 12 on Apple Silicon | Translates CUDA PTX kernels to Metal 3 (`ptx2msl`, with on-disk translation cache), precompiles modules in parallel bounded by memory, and bridges `cudart64_12.dll` to a native arm64 Metal engine | [`crates/ptx2msl/`](crates/ptx2msl/), [`native/metal-runtime/`](native/metal-runtime/), [`native/engine/`](native/engine/), [`wine-dlls/cudart64_12/`](wine-dlls/cudart64_12/) |
+| Setting up Wine, Rosetta 2, OAuth login, and Studio handoff by hand | First-run wizard imports the official installer into an isolated Wine prefix, runs as an `LSUIElement` menu bar accessory to avoid a duplicate Dock icon, forwards `bambu-scan://` OAuth callbacks, and hands off **Export to Bambu Studio** to native macOS Bambu Studio (with a fresh macOS `TMPDIR`) | [`macos-app/`](macos-app/), [`packaging/bambu-scan-open-studio`](packaging/bambu-scan-open-studio) |
+| No NVIDIA GPU or CUDA 12 on Apple Silicon | Translates CUDA PTX kernels to Metal 3 (`ptx2msl`, with on-disk translation cache plus serialized 64-bit/vector volatile and CAS atomics), precompiles modules in parallel bounded by memory, and bridges `cudart64_12.dll` (including syncing dirty mapped CUDA–OpenGL textures on CUDA sync points for live laser/marker preview) to a native arm64 Metal engine | [`crates/ptx2msl/`](crates/ptx2msl/), [`native/metal-runtime/`](native/metal-runtime/), [`native/engine/`](native/engine/), [`wine-dlls/cudart64_12/`](wine-dlls/cudart64_12/) |
 | Texture restoration and super-resolution require TensorRT | Native Metal/MPS replacement behind `rc_super_resolution.dll` and a `nvinfer_10.dll` stub | [`native/sr-runtime/`](native/sr-runtime/), [`wine-dlls/rc_super_resolution/`](wine-dlls/rc_super_resolution/), [`wine-dlls/nvinfer_10/`](wine-dlls/nvinfer_10/) |
 | macOS OpenGL stops at 4.1, but the 3D viewport needs 4.6 | On macOS 26+, bundles Mesa zink (GL on Vulkan) and Mesa's KosmicKrisp Vulkan driver (Vulkan on Metal 4, with geometry shaders) from a pinned Mesa commit with three patches (`kk-residency.patch` for >32 GL windows, `shaderimage-unsized.patch` for unsized FBO compute image textures used by the live scanner preview, and `win32-swapchain-extent.patch` to clamp Win32 swapchains to at least 1×1); selected via a `libMoltenVK.dylib` shim with `mesa_glthread=false` to avoid wineserver stalls on per-point `glGet*` calls. Stock Mesa llvmpipe stays as the CPU fallback on older macOS and with `BAMBUSCAN_GL=llvmpipe` | [`wine-dlls/mesa-kk/`](wine-dlls/mesa-kk/Makefile), [`scripts/build_dmg.sh`](scripts/build_dmg.sh), [`packaging/MESA_NOTICE.txt`](packaging/MESA_NOTICE.txt) |
 | Wired USB 3.0/3.1 scanner access fails under Wine on macOS | IOKit-backed `wineusb.sys`/`wineusb.so` bus driver exposing Bambu Lab S1 (`39ED:0004` and `807C:706D`), `winusb.dll` WinUSB API implementation, and `setupapi.dll` forwarding proxy (`setupapw.dll`) adding `SPDRP_ENUMERATOR_NAME` and `CM_Get_Parent` for libusb | [`wine-dlls/wineusb/`](wine-dlls/wineusb/), [`wine-dlls/winusb/`](wine-dlls/winusb/), [`wine-dlls/setupapi/`](wine-dlls/setupapi/) |
@@ -141,6 +141,6 @@ See the [offline functional test results](docs/OFFLINE_TEST_RESULTS.md) and the 
 
 ## License
 
-This wrapper's own code is under the [MIT License](LICENSE). It contains no Bambu Lab code or assets: the Windows app, its DLLs, models and icon are imported from the user's own copy of the official installer and stay under Bambu Lab's terms. "Bambu Lab" and "Bambu Scan" are trademarks of their owner and are used here only to name the software this wrapper runs.
+This wrapper's own code is under the [MIT License](LICENSE). It contains no Bambu Lab code or assets: the Windows app, its DLLs, and models are imported from the user's own copy of the official installer and stay under Bambu Lab's terms. "Bambu Lab" and "Bambu Scan" are trademarks of their owner and are used here only to name the software this wrapper runs.
 
 Bundled third-party components keep their own licenses: Wine (LGPL-2.1, see [`packaging/WINE_NOTICE.txt`](packaging/WINE_NOTICE.txt)) and Mesa with LLVM (see [`packaging/MESA_NOTICE.txt`](packaging/MESA_NOTICE.txt)).
