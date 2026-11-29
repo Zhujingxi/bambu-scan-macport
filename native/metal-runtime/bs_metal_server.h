@@ -30,6 +30,21 @@ int bs_metal_handle_request(
     int               *out_fd
 );
 
+/* Client-scoped variant: tags created resources with client_id for cleanup on disconnect/reset. */
+int bs_metal_handle_request_for_client(
+    BsMetalContext    *ctx,
+    uint64_t           client_id,
+    const BsMsgHeader *hdr,
+    const uint8_t     *payload,
+    uint32_t           payload_len,
+    BsMsgHeader       *out_hdr,
+    uint8_t          **out_payload,
+    int               *out_fd
+);
+
+/* Releases all Metal/SHM resources owned by a disconnected client connection. */
+void bs_metal_client_disconnect(BsMetalContext *ctx, uint64_t client_id);
+
 /* Helper for standalone server / tests: sends header + optional payload + optional SCM_RIGHTS fd. */
 int bs_metal_send_response(
     int                client_fd,

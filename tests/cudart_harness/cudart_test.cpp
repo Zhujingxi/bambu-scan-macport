@@ -76,6 +76,9 @@ extern "C" {
     int     __stdcall cudaMemGetInfo(size_t *freeMem, size_t *totalMem);
     int     __stdcall cudaMalloc(void **devPtr, size_t size);
     int     __stdcall cudaFree(void *devPtr);
+    int     __stdcall cudaHostRegister(void *ptr, size_t size, unsigned int flags);
+    int     __stdcall cudaHostUnregister(void *ptr);
+    int     __stdcall cudaDeviceReset(void);
     int     __stdcall cudaMemcpy(void *dst, const void *src, size_t count, int kind);
     int     __stdcall cudaMemcpyAsync(void *dst, const void *src, size_t count, int kind, void *stream);
     int     __stdcall cudaMemcpyToSymbol(const void *sym, const void *src, size_t count, size_t off, int kind);
@@ -572,6 +575,40 @@ int main(int argc, char **argv) {
         }
     }
 
+    // Empty arena slabs (<= 2 MiB suballocations) should reclaim back to at most 1 warm 4 MiB arena slab.
+    {
+        const size_t small_bytes = 1536 * 1024; // 1.5 MiB -> 2 per 4 MiB arena slab
+        std::vector<void *> ptrs(16, nullptr);  // 8 arena slabs = 32 MiB
+        for (size_t i = 0; i < ptrs.size(); ++i) CHECK(cudaMalloc(&ptrs[i], small_bytes));
+        for (size_t i = 0; i < ptrs.size(); ++i) CHECK(cudaFree(ptrs[i]));
+        size_t available = 0;
+        CHECK(cudaMemGetInfo(&available, &tmem));
+        if (available + 8 * 1024 * 1024 < fmem) {
+            fprintf(stderr, "Empty arena slabs retained %zu bytes\n", fmem - available);
+            return 1;
+        }
+    }
+
+    // Duplicate cudaHostRegister must reject without leaking a second GPU shadow buffer.
+    {
+        const size_t host_bytes = 8 * 1024 * 1024;
+        std::vector<uint8_t> host_buf(host_bytes, 0x5Au);
+        size_t before = 0, after = 0;
+        CHECK(cudaMemGetInfo(&before, &tmem));
+        CHECK(cudaHostRegister(host_buf.data(), host_bytes, 0));
+        int dup_err = cudaHostRegister(host_buf.data(), host_bytes, 0);
+        if (dup_err != 712) {
+            fprintf(stderr, "Expected duplicate cudaHostRegister error 712, got %d\n", dup_err);
+            return 1;
+        }
+        CHECK(cudaHostUnregister(host_buf.data()));
+        CHECK(cudaMemGetInfo(&after, &tmem));
+        if (after + host_bytes / 2 < before) {
+            fprintf(stderr, "cudaHostRegister shadow buffer retained %zu bytes\n", before - after);
+            return 1;
+        }
+    }
+
     // Cold fatbin compile timing
     FatBinBuilder fb;
     std::string cold_ptx = precompiled ? TEST_PTX : std::string("// cold-salt-") +
@@ -833,6 +870,32 @@ int main(int argc, char **argv) {
     CHECK(cudaFree(d_spin));
     CHECK(cudaFree(d_spout));
 
+    // Large spill (>4 MiB) should be transient and released after completion rather than pinned forever.
+    {
+        size_t before = 0, after = 0;
+        CHECK(cudaMemGetInfo(&before, &tmem));
+        const uint32_t big_ctas = 400; // 400 * 40960 B = ~15.6 MiB spill buffer
+        const uint32_t big_n = big_ctas * 64u;
+        uint32_t *d_bin = nullptr, *d_bout = nullptr;
+        CHECK(cudaMalloc((void **)&d_bin, big_n * sizeof(uint32_t)));
+        CHECK(cudaMalloc((void **)&d_bout, big_n * sizeof(uint32_t)));
+        for (uint32_t i = 0; i < big_n; ++i) d_bin[i] = i;
+        void *bargs[] = { &d_bin, &d_bout };
+        CHECK(cudaLaunchKernel((const void *)&stub_spill_40k, dim3(big_ctas), dim3(64), bargs, 0, nullptr));
+        CHECK(cudaDeviceSynchronize());
+        if (d_bout[(big_ctas - 1) * 64u] != (big_ctas - 1) * 64u + 63u + (big_ctas - 1)) {
+            fprintf(stderr, "Large spill mismatch: got %u\n", d_bout[(big_ctas - 1) * 64u]);
+            return 1;
+        }
+        CHECK(cudaFree(d_bin));
+        CHECK(cudaFree(d_bout));
+        CHECK(cudaMemGetInfo(&after, &tmem));
+        if (after + 6 * 1024 * 1024 < before) {
+            fprintf(stderr, "Transient large spill buffer retained %zu bytes\n", before - after);
+            return 1;
+        }
+    }
+
     // Test 9: gpu_info.dll unified memory probe
     HMODULE gpuInfoMod = LoadLibraryA("gpu_info.dll");
     if (!gpuInfoMod) {
@@ -1047,6 +1110,44 @@ int main(int argc, char **argv) {
     CHECK(cudaFree(d_au64)); CHECK(cudaFree(d_af32));
     CHECK(cudaFree(d_gout)); CHECK(cudaFree(d_counter)); CHECK(cudaFree(d_copy_dst));
     CHECK(cudaFree(d_sout));
+
+    // Test 13: cudaDeviceReset reclaims unreleased GPU buffers/streams/events and keeps registered kernels usable.
+    {
+        size_t before = 0, after = 0;
+        CHECK(cudaMemGetInfo(&before, &tmem));
+        void *leaked_buf = nullptr, *leaked_stream = nullptr, *leaked_ev = nullptr;
+        CHECK(cudaMalloc(&leaked_buf, 16 * 1024 * 1024));
+        CHECK(cudaStreamCreate(&leaked_stream));
+        CHECK(cudaEventCreate(&leaked_ev));
+        CHECK(cudaEventRecord(leaked_ev, leaked_stream));
+        CHECK(cudaDeviceReset());
+        CHECK(cudaMemGetInfo(&after, &tmem));
+        if (after + 8 * 1024 * 1024 < before) {
+            fprintf(stderr, "cudaDeviceReset retained %zu bytes\n", before - after);
+            return 1;
+        }
+        // Verify registered kernel still executes cleanly after cudaDeviceReset.
+        UvaPacket *rpkt = nullptr;
+        float *ra = nullptr;
+        double *rb = nullptr, *rc = nullptr;
+        CHECK(cudaMalloc((void **)&rpkt, sizeof(UvaPacket)));
+        CHECK(cudaMalloc((void **)&ra, 4 * sizeof(float)));
+        CHECK(cudaMalloc((void **)&rb, 4 * sizeof(double)));
+        CHECK(cudaMalloc((void **)&rc, 4 * sizeof(double)));
+        for (int i = 0; i < 4; ++i) { ra[i] = 3.0f; rb[i] = 4.0; rc[i] = 0.0; }
+        rpkt->in_a = ra; rpkt->in_b = rb; rpkt->out_c = rc; rpkt->n = 4;
+        void *rargs[] = { &rpkt };
+        CHECK(cudaLaunchKernel((const void *)&stub_uva_fp64, dim3(1), dim3(4), rargs, 0, nullptr));
+        CHECK(cudaDeviceSynchronize());
+        double exp = 5.0 * 1.125 - 4.0 / 3.0;
+        if (fabs(rc[0] - exp) > 1e-12) {
+            fprintf(stderr, "Post-reset kernel failed: got %.12f exp %.12f\n", rc[0], exp);
+            return 1;
+        }
+        CHECK(cudaFree(rpkt)); CHECK(cudaFree(ra)); CHECK(cudaFree(rb)); CHECK(cudaFree(rc));
+        printf("13. cudaDeviceReset resource reclamation + post-reset kernel OK\n");
+    }
+
     __cudaUnregisterFatBinary(h);
 
     printf("ALL WINE CUDA TESTS PASSED!\n");

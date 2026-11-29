@@ -79,9 +79,13 @@ static inline int bs_ipc_read_full_with_fd(int fd, void *buf, size_t len, int *o
         ssize_t n = recvmsg(fd, &msg, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (out_fd && *out_fd >= 0) { close(*out_fd); *out_fd = -1; }
             return -1;
         }
-        if (n == 0) return -1;
+        if (n == 0) {
+            if (out_fd && *out_fd >= 0) { close(*out_fd); *out_fd = -1; }
+            return -1;
+        }
         for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
             if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
                 cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
@@ -246,6 +250,7 @@ static inline int bs_ipc_call_with_preferred_env(
     memset(&resp_hdr, 0, sizeof(resp_hdr));
     if (bs_ipc_read_full_with_fd(c->fd, &resp_hdr, sizeof(resp_hdr), out_fd) != 0 ||
         resp_hdr.magic != BAMBUSCAN_PROTOCOL_MAGIC) {
+        if (out_fd && *out_fd >= 0) { close(*out_fd); *out_fd = -1; }
         close(c->fd);
         c->fd = -1;
         pthread_mutex_unlock(&c->lock);
@@ -255,6 +260,7 @@ static inline int bs_ipc_call_with_preferred_env(
     if (resp_hdr.payload_size > 0) {
         void *rbuf = malloc(resp_hdr.payload_size);
         if (!rbuf) {
+            if (out_fd && *out_fd >= 0) { close(*out_fd); *out_fd = -1; }
             close(c->fd);
             c->fd = -1;
             pthread_mutex_unlock(&c->lock);
@@ -262,6 +268,7 @@ static inline int bs_ipc_call_with_preferred_env(
         }
         if (bs_ipc_read_exact(c->fd, rbuf, resp_hdr.payload_size) != 0) {
             free(rbuf);
+            if (out_fd && *out_fd >= 0) { close(*out_fd); *out_fd = -1; }
             close(c->fd);
             c->fd = -1;
             pthread_mutex_unlock(&c->lock);

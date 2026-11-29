@@ -214,7 +214,7 @@ static void open_interfaces(struct bs_dev *d)
     io_service_t s;
 
     if ((*d->dev)->CreateInterfaceIterator(d->dev, &req, &it)) return;
-    while ((s = IOIteratorNext(it)) && d->niface < MAX_IFACES) {
+    while (d->niface < MAX_IFACES && (s = IOIteratorNext(it))) {
         struct bs_iface *f = &d->ifaces[d->niface];
         usb_intf_t intf = query_plugin(s, kIOUSBInterfaceUserClientTypeID, kIOUSBInterfaceInterfaceID800);
         IOObjectRelease(s);
@@ -398,6 +398,8 @@ static uint32_t bs_enumerate(void *args)
     struct bs_usb_dev_info *out = (struct bs_usb_dev_info *)(uintptr_t)p->devs;
     io_iterator_t it;
     io_service_t s;
+    uint64_t seen_ids[64];
+    size_t seen_count = 0;
 
     p->count = 0;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &it))
@@ -408,16 +410,18 @@ static uint32_t bs_enumerate(void *args)
 
         for (i = 0; i < sizeof(supported_ids) / sizeof(supported_ids[0]); i++)
             if (supported_ids[i][0] == vid && supported_ids[i][1] == pid) break;
-        if (i < sizeof(supported_ids) / sizeof(supported_ids[0]) && p->count < p->cap) {
+        if (i < sizeof(supported_ids) / sizeof(supported_ids[0])) {
+            uint64_t id = 0;
+            IORegistryEntryGetRegistryEntryID(s, &id);
+            if (seen_count < sizeof(seen_ids) / sizeof(seen_ids[0])) seen_ids[seen_count++] = id;
+            if (p->count < p->cap) {
             struct bs_usb_dev_info *info = &out[p->count];
             uint16_t bcd_usb = (uint16_t)prop_or(s, CFSTR("bcdUSB"), 0x0200);
             uint16_t bcd_dev = (uint16_t)prop_or(s, CFSTR("bcdDevice"), 0);
             CFTypeRef serial = IORegistryEntryCreateCFProperty(s, CFSTR("kUSBSerialNumberString"), kCFAllocatorDefault, 0);
             uint8_t *dd = info->desc;
-            uint64_t id = 0;
 
             memset(info, 0, sizeof(*info));
-            IORegistryEntryGetRegistryEntryID(s, &id);
             info->id = id;
             info->location = (uint32_t)prop_or(s, CFSTR("locationID"), 0);
             info->speed = (uint8_t)prop_or(s, CFSTR("Device Speed"), BS_SPEED_HIGH);
@@ -441,15 +445,41 @@ static uint32_t bs_enumerate(void *args)
 
             pthread_mutex_lock(&lock);
             {
-                struct bs_dev *d = get_dev(id);
-                info->config_value = d ? first_config_value(d->dev) : 1;
+                struct bs_dev *d = find_dev(id);
+                if (d) {
+                    info->config_value = first_config_value(d->dev);
+                } else {
+                    usb_dev_t tmp = query_plugin(s, kIOUSBDeviceUserClientTypeID, kIOUSBDeviceInterfaceID650);
+                    info->config_value = tmp ? first_config_value(tmp) : 1;
+                    if (tmp) (*tmp)->Release(tmp);
+                }
             }
             pthread_mutex_unlock(&lock);
             p->count++;
+            }
         }
         IOObjectRelease(s);
     }
     IOObjectRelease(it);
+
+    /* Reclaim idle cached device interfaces that are no longer present in IOKit. */
+    pthread_mutex_lock(&lock);
+    {
+        struct bs_dev **pp = &devices;
+        while (*pp) {
+            struct bs_dev *d = *pp;
+            size_t k = 0;
+            for (; k < seen_count; k++) if (seen_ids[k] == d->id) break;
+            if (k == seen_count && !d->open_count && !d->pending) {
+                *pp = d->next;
+                (*d->dev)->Release(d->dev);
+                free(d);
+            } else {
+                pp = &d->next;
+            }
+        }
+    }
+    pthread_mutex_unlock(&lock);
     return ST_SUCCESS;
 }
 

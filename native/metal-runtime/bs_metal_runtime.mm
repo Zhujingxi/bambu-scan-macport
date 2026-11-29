@@ -90,8 +90,25 @@ static std::string bs_sha256_hex(const uint8_t *data, size_t len, const char *ex
     return std::string(hex);
 }
 
+static constexpr uint64_t kMaxRetainedSpillBytes = 4ull * 1024ull * 1024ull;
+
+struct BsModuleKey {
+    uint64_t client_id;
+    uint64_t module_id;
+    bool operator==(const BsModuleKey &o) const {
+        return client_id == o.client_id && module_id == o.module_id;
+    }
+};
+
+struct BsModuleKeyHash {
+    size_t operator()(const BsModuleKey &k) const {
+        return std::hash<uint64_t>{}(k.client_id) ^ (std::hash<uint64_t>{}(k.module_id) * 0x9e3779b97f4a7c15ull);
+    }
+};
+
 struct BsSlab {
     uint64_t       slab_id;
+    uint64_t       owner_client_id;
     int            fd;
     void          *cpu_ptr;
     uint64_t       size_bytes;
@@ -124,6 +141,7 @@ struct BsCompileUnit {
 
 struct BsKernel {
     uint64_t                    handle;
+    uint64_t                    owner_client_id;
     uint64_t                    module_id;
     uint32_t                    unit_idx;
     std::string                 name;
@@ -163,22 +181,29 @@ struct BsPrecompiledModule {
 
 struct BsStream {
     uint64_t              stream_id;
+    uint64_t              owner_client_id;
     id<MTLCommandQueue>   queue;
     id<MTLCommandBuffer>  last_cmd_buf;
+    uint64_t              last_cmd_buf_tag = 0;
     __weak id<MTLCommandBuffer> detached_wait_buf;
 };
 
 struct BsEvent {
     uint64_t              event_id;
+    uint64_t              owner_client_id;
     uint32_t              flags;
     id<MTLCommandBuffer>  recorded_cmd_buf;
     uint64_t              recorded_seq;
     double                fallback_wall_ms;
+    double                gpu_start_time = 0.0;
+    double                gpu_end_time = 0.0;
+    uint64_t              cmd_buf_tag = 0;
     bool                  recorded;
 };
 
 struct BsArray {
     uint64_t      array_id;
+    uint64_t      owner_client_id;
     uint64_t      slab_id;
     uint64_t      gpu_va;
     uint32_t      width;
@@ -193,6 +218,7 @@ struct BsArray {
 
 struct BsSurface {
     uint64_t      handle; // equals desc_gpu_va
+    uint64_t      owner_client_id;
     id<MTLBuffer> desc_buf;
 };
 
@@ -202,6 +228,7 @@ struct BsMetalContext {
     id<MTLCommandQueue>                       default_queue;
     id<MTLSharedEvent>                        shared_event;
     uint64_t                                  next_shared_event_val;
+    uint64_t                                  next_cmd_buf_tag;
     id<MTLBuffer>                             locks_buf;
     id<MTLBuffer>                             dummy_const_buf;
     id<MTLBuffer>                             dummy_surfaces_buf;
@@ -213,7 +240,7 @@ struct BsMetalContext {
     uint64_t                                  next_event_id;
     uint64_t                                  next_array_id;
     std::unordered_map<uint64_t, BsSlab>      slabs;
-    std::unordered_map<uint64_t, BsModule>    modules;
+    std::unordered_map<BsModuleKey, BsModule, BsModuleKeyHash> modules;
     std::unordered_map<uint64_t, BsKernel>    kernels;
     std::unordered_map<std::string, BsPrecompiledModule> precompiled_modules;
     std::unordered_set<std::string>            precompiling_modules;
@@ -290,6 +317,7 @@ static id<MTLCommandBuffer> bs_take_stream_wait_locked(BsStream &stream) {
     if (cb) {
         stream.detached_wait_buf = cb;
         stream.last_cmd_buf = nil;
+        stream.last_cmd_buf_tag = 0;
     }
     return cb;
 }
@@ -299,6 +327,32 @@ static void bs_flush_stream_locked(BsStream &stream) {
     // A sync waiting outside ctx->lock took this buffer; bs_free_slab must not munmap under it.
     [stream.detached_wait_buf waitUntilCompleted];
     stream.last_cmd_buf = nil;
+    stream.last_cmd_buf_tag = 0;
+}
+
+static void bs_retire_completed_event_locked(BsEvent &ev) {
+    if (!ev.recorded_cmd_buf) return;
+    MTLCommandBufferStatus st = ev.recorded_cmd_buf.status;
+    if (st == MTLCommandBufferStatusCompleted || st == MTLCommandBufferStatusError) {
+        ev.gpu_start_time = ev.recorded_cmd_buf.GPUStartTime;
+        ev.gpu_end_time = ev.recorded_cmd_buf.GPUEndTime;
+        ev.recorded_cmd_buf = nil;
+    }
+}
+
+static void bs_retire_all_completed_events_locked(BsMetalContext *ctx) {
+    for (auto &ekv : ctx->events) {
+        bs_retire_completed_event_locked(ekv.second);
+    }
+}
+
+static void bs_erase_module_locked(BsMetalContext *ctx, const BsModuleKey &key) {
+    auto it = ctx->modules.find(key);
+    if (it == ctx->modules.end()) return;
+    for (uint64_t kh : it->second.kernel_handles) {
+        ctx->kernels.erase(kh);
+    }
+    ctx->modules.erase(it);
 }
 
 static bool bs_find_buf_for_va(BsMetalContext *ctx, uint64_t va, id<MTLBuffer> __strong *out_buf, uint64_t *out_off) {
@@ -405,16 +459,15 @@ extern "C" BsMetalContext *bs_metal_context_create(void) {
         ctx->default_queue = [dev newCommandQueue];
         ctx->shared_event = [dev newSharedEvent];
         ctx->next_shared_event_val = 1;
+        ctx->next_cmd_buf_tag = 1;
         ctx->locks_buf = [dev newBufferWithLength:(4096 * sizeof(uint32_t)) options:MTLResourceStorageModeShared];
         memset(ctx->locks_buf.contents, 0, ctx->locks_buf.length);
         ctx->dummy_const_buf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
         memset(ctx->dummy_const_buf.contents, 0, 256);
         ctx->dummy_surfaces_buf = [dev newBufferWithLength:sizeof(BsSurfaceDesc) options:MTLResourceStorageModeShared];
         memset(ctx->dummy_surfaces_buf.contents, 0, sizeof(BsSurfaceDesc));
-        ctx->spill_smem_buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
-        memset(ctx->spill_smem_buf.contents, 0, 4096);
-        ctx->spill_lmem_buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
-        memset(ctx->spill_lmem_buf.contents, 0, 4096);
+        ctx->spill_smem_buf = nil;
+        ctx->spill_lmem_buf = nil;
         ctx->next_slab_id = 1;
         ctx->next_kernel_handle = 1;
         ctx->next_stream_id = 1;
@@ -423,8 +476,10 @@ extern "C" BsMetalContext *bs_metal_context_create(void) {
 
         BsStream def_stream;
         def_stream.stream_id = 0;
+        def_stream.owner_client_id = 0;
         def_stream.queue = ctx->default_queue;
         def_stream.last_cmd_buf = nil;
+        def_stream.last_cmd_buf_tag = 0;
         ctx->streams[0] = def_stream;
         const char *keepwarm = getenv("BAMBUSCAN_GPU_KEEPWARM");
         if (!keepwarm || strcmp(keepwarm, "0") != 0) {
@@ -690,9 +745,15 @@ static void bs_compile_vis_fn_unit(
     if (!bfn) {
         vu.error = ferr ? ferr.localizedDescription.UTF8String : ("compileToBinary failed for " + vu.name);
         out_err = vu.error;
+        vu.library = nil;
+        vu.msl_source.clear();
+        vu.msl_source.shrink_to_fit();
         return;
     }
     vu.bin_fn = bfn;
+    vu.library = nil;
+    vu.msl_source.clear();
+    vu.msl_source.shrink_to_fit();
 }
 
 static void bs_compile_unit_psos(
@@ -833,12 +894,15 @@ static void bs_compile_unit_psos(
             k->max_threads_per_block ? k->max_threads_per_block : 1024);
         k->compile_ok = 1;
     }
+    unit.library = nil;
+    unit.msl_source.clear();
+    unit.msl_source.shrink_to_fit();
 }
 
 static bool bs_ensure_kernel_pso_locked(BsMetalContext *ctx, BsKernel &k) {
     if (k.pso) return true;
     if (ctx->precompiled_only) return false;
-    auto mit = ctx->modules.find(k.module_id);
+    auto mit = ctx->modules.find(BsModuleKey{k.owner_client_id, k.module_id});
     if (mit == ctx->modules.end()) return false;
     BsModule &mod = mit->second;
     if (k.unit_idx >= mod.units.size()) return false;
@@ -884,9 +948,6 @@ static bool bs_ensure_kernel_pso_locked(BsMetalContext *ctx, BsKernel &k) {
     if (archive && dirty) {
         // Never pass error:nil here: Metal dereferences it when serialization fails (appending to an archive holding a visible function does).
         [archive serializeToURL:binURL error:&err];
-    }
-    if (!mod.library && mod.units[k.unit_idx].library) {
-        mod.library = mod.units[k.unit_idx].library;
     }
     return k.pso != nil;
 }
@@ -1128,7 +1189,6 @@ static int bs_compile_module_metal(
 
     double t2 = bs_now_ms();
     BOOL archiveExisted = !bypass_cache && [[NSFileManager defaultManager] fileExistsAtPath:binArchivePath];
-    id<MTLLibrary> firstLib = nil;
     bool hit = (archiveExisted != NO);
     bool archiveDirty = false;
     id<MTLBinaryArchive> archive = nil;
@@ -1211,7 +1271,6 @@ static int bs_compile_module_metal(
         for (size_t u = 0; u < ucount; ++u) {
             if (!u_hit[u]) hit = false;
             if (u_dirty[u]) archiveDirty = true;
-            if (!firstLib && units[u].library) firstLib = units[u].library;
             if (!u_err[u].empty() && out_diag) *out_diag = u_err[u];
         }
 
@@ -1227,7 +1286,7 @@ static int bs_compile_module_metal(
     if (out_cache_hit) *out_cache_hit = hit;
 
     *out_kernels = std::move(staged);
-    out_mod->library = firstLib;
+    out_mod->library = nil;
     out_mod->const_buf = constBuf;
     out_mod->const_gpu_va = constBuf ? constBuf.gpuAddress : 0;
     out_mod->const_size_bytes = constBuf ? constBuf.length : 0;
@@ -1324,8 +1383,95 @@ static void bs_make_resp_hdr(const BsMsgHeader *req, BsMsgHeader *out, uint32_t 
     out->flags = 0;
 }
 
+static void bs_reset_client_locked(BsMetalContext *ctx, uint64_t client_id, bool reset_modules) {
+    for (auto &skv : ctx->streams) {
+        if (skv.first == 0 || skv.second.owner_client_id == client_id) {
+            bs_flush_stream_locked(skv.second);
+        }
+    }
+    bs_retire_all_completed_events_locked(ctx);
+
+    for (auto it = ctx->events.begin(); it != ctx->events.end(); ) {
+        if (it->second.owner_client_id == client_id) {
+            it->second.recorded_cmd_buf = nil;
+            it = ctx->events.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = ctx->streams.begin(); it != ctx->streams.end(); ) {
+        if (it->first != 0 && it->second.owner_client_id == client_id) {
+            if (it->second.queue && ctx->free_stream_queues.size() < 64) {
+                ctx->free_stream_queues.push_back(it->second.queue);
+            }
+            it = ctx->streams.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = ctx->surfaces.begin(); it != ctx->surfaces.end(); ) {
+        if (it->second.owner_client_id == client_id) {
+            it = ctx->surfaces.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = ctx->arrays.begin(); it != ctx->arrays.end(); ) {
+        if (it->second.owner_client_id == client_id) {
+            it = ctx->arrays.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (reset_modules) {
+        std::vector<BsModuleKey> mod_keys;
+        for (const auto &mkv : ctx->modules) {
+            if (mkv.first.client_id == client_id) {
+                mod_keys.push_back(mkv.first);
+            }
+        }
+        for (const auto &mk : mod_keys) {
+            bs_erase_module_locked(ctx, mk);
+        }
+    }
+    for (auto it = ctx->slabs.begin(); it != ctx->slabs.end(); ) {
+        if (it->second.owner_client_id == client_id) {
+            bs_free_slab(it->second);
+            it = ctx->slabs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (ctx->slabs.empty()) {
+        ctx->spill_smem_buf = nil;
+        ctx->spill_lmem_buf = nil;
+    }
+}
+
+extern "C" void bs_metal_client_disconnect(BsMetalContext *ctx, uint64_t client_id) {
+    if (!ctx) return;
+    @autoreleasepool {
+        pthread_mutex_lock(&ctx->lock);
+        bs_reset_client_locked(ctx, client_id, true);
+        pthread_mutex_unlock(&ctx->lock);
+    }
+}
+
 extern "C" int bs_metal_handle_request(
     BsMetalContext    *ctx,
+    const BsMsgHeader *hdr,
+    const uint8_t     *payload,
+    uint32_t           payload_len,
+    BsMsgHeader       *out_hdr,
+    uint8_t          **out_payload,
+    int               *out_fd
+) {
+    return bs_metal_handle_request_for_client(ctx, 0, hdr, payload, payload_len, out_hdr, out_payload, out_fd);
+}
+
+extern "C" int bs_metal_handle_request_for_client(
+    BsMetalContext    *ctx,
+    uint64_t           client_id,
     const BsMsgHeader *hdr,
     const uint8_t     *payload,
     uint32_t           payload_len,
@@ -1351,6 +1497,19 @@ extern "C" int bs_metal_handle_request(
 
         pthread_mutex_lock(&ctx->lock);
         if (cmd == BS_CMD_PING) {
+            bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
+            pthread_mutex_unlock(&ctx->lock);
+            return 0;
+        }
+
+        if (cmd == BS_CMD_CLIENT_RESET) {
+            bool reset_modules = false;
+            if (payload_len >= sizeof(BsClientResetReq) && payload) {
+                BsClientResetReq rreq;
+                memcpy(&rreq, payload, sizeof(rreq));
+                reset_modules = (rreq.reset_modules != 0);
+            }
+            bs_reset_client_locked(ctx, client_id, reset_modules);
             bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
             pthread_mutex_unlock(&ctx->lock);
             return 0;
@@ -1388,6 +1547,7 @@ extern "C" int bs_metal_handle_request(
                 pthread_mutex_unlock(&ctx->lock);
                 return 0;
             }
+            slab.owner_client_id = client_id;
             ctx->slabs[slab.slab_id] = slab;
             BsShmAllocResp *resp = (BsShmAllocResp *)calloc(1, sizeof(BsShmAllocResp));
             resp->slab_id = slab.slab_id;
@@ -1416,6 +1576,7 @@ extern "C" int bs_metal_handle_request(
             for (auto &skv : ctx->streams) {
                 bs_flush_stream_locked(skv.second);
             }
+            bs_retire_all_completed_events_locked(ctx);
             bs_free_slab(it->second);
             ctx->slabs.erase(it);
             bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
@@ -1490,19 +1651,23 @@ extern "C" int bs_metal_handle_request(
                 return 0;
             }
 
+            BsModuleKey mkey{client_id, req->module_id};
+            bs_erase_module_locked(ctx, mkey);
+
             size_t total_resp_sz = sizeof(BsRegisterModuleResp);
             for (auto &k : kerns) {
+                k.owner_client_id = client_id;
                 k.module_id = req->module_id;
                 k.handle = ctx->next_kernel_handle++;
                 mod.kernel_handles.push_back(k.handle);
                 ctx->kernels[k.handle] = k;
                 total_resp_sz += sizeof(BsKernelInfo) + bs_align_up_64(k.name.size() + 1, 8);
             }
-            ctx->modules[req->module_id] = std::move(mod);
+            ctx->modules[mkey] = std::move(mod);
             uint8_t *rbuf = (uint8_t *)calloc(1, total_resp_sz);
             BsRegisterModuleResp *r = (BsRegisterModuleResp *)rbuf;
-            r->const_gpu_va = ctx->modules[req->module_id].const_gpu_va;
-            r->const_size_bytes = ctx->modules[req->module_id].const_size_bytes;
+            r->const_gpu_va = ctx->modules[mkey].const_gpu_va;
+            r->const_size_bytes = ctx->modules[mkey].const_size_bytes;
             r->kernel_count = (uint32_t)kerns.size();
             r->compiled_ok = 1;
             size_t wo = sizeof(BsRegisterModuleResp);
@@ -1532,13 +1697,7 @@ extern "C" int bs_metal_handle_request(
             }
             uint64_t mod_id = 0;
             memcpy(&mod_id, payload, 8);
-            auto it = ctx->modules.find(mod_id);
-            if (it != ctx->modules.end()) {
-                for (uint64_t kh : it->second.kernel_handles) {
-                    ctx->kernels.erase(kh);
-                }
-                ctx->modules.erase(it);
-            }
+            bs_erase_module_locked(ctx, BsModuleKey{client_id, mod_id});
             bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
             pthread_mutex_unlock(&ctx->lock);
             return 0;
@@ -1551,7 +1710,7 @@ extern "C" int bs_metal_handle_request(
                 return 0;
             }
             const BsMemcpyToSymbolReq *req = (const BsMemcpyToSymbolReq *)payload;
-            auto mit = ctx->modules.find(req->module_id);
+            auto mit = ctx->modules.find(BsModuleKey{client_id, req->module_id});
             if (mit == ctx->modules.end()) {
                 bs_make_resp_hdr(hdr, out_hdr, BS_ERR_NOT_FOUND, 0);
                 pthread_mutex_unlock(&ctx->lock);
@@ -1586,6 +1745,7 @@ extern "C" int bs_metal_handle_request(
         if (cmd == BS_CMD_STREAM_CREATE) {
             BsStream st;
             st.stream_id = ctx->next_stream_id++;
+            st.owner_client_id = client_id;
             if (ctx->free_stream_queues.empty()) {
                 st.queue = [ctx->device newCommandQueue];
             } else {
@@ -1593,6 +1753,7 @@ extern "C" int bs_metal_handle_request(
                 ctx->free_stream_queues.pop_back();
             }
             st.last_cmd_buf = nil;
+            st.last_cmd_buf_tag = 0;
             ctx->streams[st.stream_id] = st;
             BsStreamCreateResp *resp = (BsStreamCreateResp *)calloc(1, sizeof(BsStreamCreateResp));
             resp->stream_id = st.stream_id;
@@ -1654,10 +1815,14 @@ extern "C" int bs_metal_handle_request(
         if (cmd == BS_CMD_EVENT_CREATE) {
             BsEvent ev;
             ev.event_id = ctx->next_event_id++;
+            ev.owner_client_id = client_id;
             ev.flags = (payload_len >= sizeof(BsEventCreateReq)) ? ((const BsEventCreateReq *)payload)->flags : 0;
             ev.recorded_cmd_buf = nil;
             ev.recorded_seq = 0;
             ev.fallback_wall_ms = bs_now_ms();
+            ev.gpu_start_time = 0.0;
+            ev.gpu_end_time = 0.0;
+            ev.cmd_buf_tag = 0;
             ev.recorded = false;
             ctx->events[ev.event_id] = ev;
             BsEventCreateResp *resp = (BsEventCreateResp *)calloc(1, sizeof(BsEventCreateResp));
@@ -1693,26 +1858,35 @@ extern "C" int bs_metal_handle_request(
             auto sit = ctx->streams.find(req->stream_id);
             if (sit == ctx->streams.end()) sit = ctx->streams.find(0);
             id<MTLCommandBuffer> cb = sit->second.last_cmd_buf;
+            uint64_t cb_tag = sit->second.last_cmd_buf_tag;
             if (!cb) {
                 cb = [sit->second.queue commandBuffer];
                 uint64_t seq = ctx->next_shared_event_val++;
+                cb_tag = ctx->next_cmd_buf_tag++;
                 [cb encodeSignalEvent:ctx->shared_event value:seq];
                 [cb commit];
                 sit->second.last_cmd_buf = cb;
+                sit->second.last_cmd_buf_tag = cb_tag;
                 eit->second.recorded_seq = seq;
             } else {
                 uint64_t seq = ctx->next_shared_event_val++;
+                uint64_t marker_tag = ctx->next_cmd_buf_tag++;
                 id<MTLCommandBuffer> marker = [sit->second.queue commandBuffer];
                 [marker encodeSignalEvent:ctx->shared_event value:seq];
                 [marker commit];
                 sit->second.last_cmd_buf = marker;
+                sit->second.last_cmd_buf_tag = marker_tag;
                 eit->second.recorded_seq = seq;
                 eit->second.recorded_cmd_buf = cb;
                 cb = nil;
             }
             if (cb) eit->second.recorded_cmd_buf = cb;
+            eit->second.cmd_buf_tag = cb_tag;
+            eit->second.gpu_start_time = 0.0;
+            eit->second.gpu_end_time = 0.0;
             eit->second.fallback_wall_ms = bs_now_ms();
             eit->second.recorded = true;
+            bs_retire_completed_event_locked(eit->second);
             bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
             pthread_mutex_unlock(&ctx->lock);
             return 0;
@@ -1724,10 +1898,20 @@ extern "C" int bs_metal_handle_request(
                 pthread_mutex_unlock(&ctx->lock);
                 return 0;
             }
-            auto eit = ctx->events.find(((const BsEventOpReq *)payload)->event_id);
+            uint64_t ev_id = ((const BsEventOpReq *)payload)->event_id;
+            auto eit = ctx->events.find(ev_id);
             id<MTLCommandBuffer> cb = (eit != ctx->events.end()) ? eit->second.recorded_cmd_buf : nil;
+            uint64_t tag = (eit != ctx->events.end()) ? eit->second.cmd_buf_tag : 0;
             pthread_mutex_unlock(&ctx->lock);
-            if (cb) [cb waitUntilCompleted];
+            if (cb) {
+                [cb waitUntilCompleted];
+                pthread_mutex_lock(&ctx->lock);
+                auto eit2 = ctx->events.find(ev_id);
+                if (eit2 != ctx->events.end() && eit2->second.cmd_buf_tag == tag) {
+                    bs_retire_completed_event_locked(eit2->second);
+                }
+                pthread_mutex_unlock(&ctx->lock);
+            }
             bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
             return 0;
         }
@@ -1740,9 +1924,9 @@ extern "C" int bs_metal_handle_request(
             }
             auto eit = ctx->events.find(((const BsEventOpReq *)payload)->event_id);
             uint32_t st = BS_OK;
-            if (eit != ctx->events.end() && eit->second.recorded_cmd_buf) {
-                MTLCommandBufferStatus s = eit->second.recorded_cmd_buf.status;
-                if (s != MTLCommandBufferStatusCompleted && s != MTLCommandBufferStatusError) {
+            if (eit != ctx->events.end()) {
+                bs_retire_completed_event_locked(eit->second);
+                if (eit->second.recorded_cmd_buf) {
                     st = BS_ERR_NOT_FOUND;
                 }
             }
@@ -1758,25 +1942,55 @@ extern "C" int bs_metal_handle_request(
                 return 0;
             }
             const BsEventElapsedReq *req = (const BsEventElapsedReq *)payload;
-            auto it1 = ctx->events.find(req->start_event_id);
-            auto it2 = ctx->events.find(req->end_event_id);
+            uint64_t id1 = req->start_event_id;
+            uint64_t id2 = req->end_event_id;
+            auto it1 = ctx->events.find(id1);
+            auto it2 = ctx->events.find(id2);
             if (it1 == ctx->events.end() || it2 == ctx->events.end()) {
                 bs_make_resp_hdr(hdr, out_hdr, BS_ERR_NOT_FOUND, 0);
                 pthread_mutex_unlock(&ctx->lock);
                 return 0;
             }
+            bs_retire_completed_event_locked(it1->second);
+            bs_retire_completed_event_locked(it2->second);
             id<MTLCommandBuffer> b1 = it1->second.recorded_cmd_buf;
             id<MTLCommandBuffer> b2 = it2->second.recorded_cmd_buf;
+            double e1 = it1->second.gpu_end_time;
+            double s2 = it2->second.gpu_start_time, e2 = it2->second.gpu_end_time;
+            uint64_t tag1 = it1->second.cmd_buf_tag, tag2 = it2->second.cmd_buf_tag;
             double w1 = it1->second.fallback_wall_ms;
             double w2 = it2->second.fallback_wall_ms;
             pthread_mutex_unlock(&ctx->lock);
-            if (b1) [b1 waitUntilCompleted];
-            if (b2) [b2 waitUntilCompleted];
+            if (b1) {
+                [b1 waitUntilCompleted];
+                e1 = b1.GPUEndTime;
+            }
+            if (b2) {
+                [b2 waitUntilCompleted];
+                s2 = b2.GPUStartTime;
+                e2 = b2.GPUEndTime;
+            }
+            if (b1 || b2) {
+                pthread_mutex_lock(&ctx->lock);
+                if (b1) {
+                    auto r1 = ctx->events.find(id1);
+                    if (r1 != ctx->events.end() && r1->second.cmd_buf_tag == tag1) {
+                        bs_retire_completed_event_locked(r1->second);
+                    }
+                }
+                if (b2) {
+                    auto r2 = ctx->events.find(id2);
+                    if (r2 != ctx->events.end() && r2->second.cmd_buf_tag == tag2) {
+                        bs_retire_completed_event_locked(r2->second);
+                    }
+                }
+                pthread_mutex_unlock(&ctx->lock);
+            }
             float ms = 0.0f;
-            if (b1 && b2 && b2.GPUEndTime > 0.0 && b1.GPUEndTime > 0.0 && b2 != b1) {
-                ms = (float)((b2.GPUEndTime - b1.GPUEndTime) * 1000.0);
-            } else if (b2 && b2.GPUEndTime > b2.GPUStartTime) {
-                ms = (float)((b2.GPUEndTime - b2.GPUStartTime) * 1000.0);
+            if (e2 > 0.0 && e1 > 0.0 && tag1 != 0 && tag2 != 0 && tag2 != tag1) {
+                ms = (float)((e2 - e1) * 1000.0);
+            } else if (e2 > s2) {
+                ms = (float)((e2 - s2) * 1000.0);
             } else {
                 ms = (float)(w2 - w1);
             }
@@ -1803,6 +2017,7 @@ extern "C" int bs_metal_handle_request(
                 [cb encodeWaitForEvent:ctx->shared_event value:eit->second.recorded_seq];
                 [cb commit];
                 sit->second.last_cmd_buf = cb;
+                sit->second.last_cmd_buf_tag = ctx->next_cmd_buf_tag++;
             }
             bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
             pthread_mutex_unlock(&ctx->lock);
@@ -1849,7 +2064,7 @@ extern "C" int bs_metal_handle_request(
                         break;
                     }
                     const BsKernel &k = kit->second;
-                    auto mit = ctx->modules.find(k.module_id);
+                    auto mit = ctx->modules.find(BsModuleKey{k.owner_client_id, k.module_id});
                     id<MTLBuffer> constBuf = (mit != ctx->modules.end() && mit->second.const_buf)
                         ? mit->second.const_buf
                         : ctx->dummy_const_buf;
@@ -1864,14 +2079,20 @@ extern "C" int bs_metal_handle_request(
                     id<MTLBuffer> spillBuf = ctx->dummy_const_buf;
                     if (k.spilled_shared_bytes > 0) {
                         uint64_t grid_blocks = (uint64_t)gx * (uint64_t)gy * (uint64_t)gz;
-                        uint64_t need = grid_blocks * (uint64_t)k.spilled_shared_bytes;
-                        if (!ctx->spill_smem_buf || ctx->spill_smem_buf.length < need) {
-                            ctx->spill_smem_buf = [ctx->device newBufferWithLength:(NSUInteger)bs_align_up_64(need, 4096)
-                                                                            options:MTLResourceStorageModeShared];
-                            residency_bound = false;
-                        }
-                        if (ctx->spill_smem_buf) {
+                        uint64_t need = bs_align_up_64(grid_blocks * (uint64_t)k.spilled_shared_bytes, 4096);
+                        if (need > kMaxRetainedSpillBytes) {
+                            spillBuf = [ctx->device newBufferWithLength:(NSUInteger)need
+                                                                options:MTLResourceStorageModeShared];
+                        } else {
+                            if (!ctx->spill_smem_buf || ctx->spill_smem_buf.length < need) {
+                                ctx->spill_smem_buf = [ctx->device newBufferWithLength:(NSUInteger)need
+                                                                                options:MTLResourceStorageModeShared];
+                            }
                             spillBuf = ctx->spill_smem_buf;
+                        }
+                        if (!spillBuf) {
+                            err_code = BS_ERR_OUT_OF_MEMORY;
+                            break;
                         }
                     }
 
@@ -1879,14 +2100,20 @@ extern "C" int bs_metal_handle_request(
                     if (k.local_bytes > 0) {
                         uint64_t grid_threads = (uint64_t)gx * (uint64_t)gy * (uint64_t)gz *
                                                 (uint64_t)bx * (uint64_t)by * (uint64_t)bz;
-                        uint64_t need_lmem = grid_threads * (uint64_t)k.local_bytes;
-                        if (!ctx->spill_lmem_buf || ctx->spill_lmem_buf.length < need_lmem) {
-                            ctx->spill_lmem_buf = [ctx->device newBufferWithLength:(NSUInteger)bs_align_up_64(need_lmem, 4096)
-                                                                            options:MTLResourceStorageModeShared];
-                            residency_bound = false;
-                        }
-                        if (ctx->spill_lmem_buf) {
+                        uint64_t need_lmem = bs_align_up_64(grid_threads * (uint64_t)k.local_bytes, 4096);
+                        if (need_lmem > kMaxRetainedSpillBytes) {
+                            lmemBuf = [ctx->device newBufferWithLength:(NSUInteger)need_lmem
+                                                               options:MTLResourceStorageModeShared];
+                        } else {
+                            if (!ctx->spill_lmem_buf || ctx->spill_lmem_buf.length < need_lmem) {
+                                ctx->spill_lmem_buf = [ctx->device newBufferWithLength:(NSUInteger)need_lmem
+                                                                                options:MTLResourceStorageModeShared];
+                            }
                             lmemBuf = ctx->spill_lmem_buf;
+                        }
+                        if (!lmemBuf) {
+                            err_code = BS_ERR_OUT_OF_MEMORY;
+                            break;
                         }
                     }
 
@@ -1906,13 +2133,13 @@ extern "C" int bs_metal_handle_request(
                         for (const auto &mkv : ctx->modules) {
                             if (mkv.second.const_buf) [cenc useResource:mkv.second.const_buf usage:rw];
                         }
-                        if (ctx->spill_smem_buf) {
-                            [cenc useResource:ctx->spill_smem_buf usage:rw];
-                        }
-                        if (ctx->spill_lmem_buf) {
-                            [cenc useResource:ctx->spill_lmem_buf usage:rw];
-                        }
                         residency_bound = true;
+                    }
+                    if (k.spilled_shared_bytes > 0) {
+                        [cenc useResource:spillBuf usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+                    }
+                    if (k.local_bytes > 0) {
+                        [cenc useResource:lmemBuf usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
                     }
 
                     [cenc setComputePipelineState:k.pso];
@@ -1925,6 +2152,10 @@ extern "C" int bs_metal_handle_request(
                         id<MTLBuffer> pb = [ctx->device newBufferWithBytes:pbytes
                                                                     length:op->param_bytes_len
                                                                    options:MTLResourceStorageModeShared];
+                        if (!pb) {
+                            err_code = BS_ERR_OUT_OF_MEMORY;
+                            break;
+                        }
                         [cenc setBuffer:pb offset:0 atIndex:0];
                     }
                     [cenc setBuffer:constBuf offset:0 atIndex:1];
@@ -1996,6 +2227,7 @@ extern "C" int bs_metal_handle_request(
             [cb commit];
             bs_note_gpu_activity(ctx);
             sit->second.last_cmd_buf = cb;
+            sit->second.last_cmd_buf_tag = ctx->next_cmd_buf_tag++;
             bool sync_after = (bh->sync_after != 0);
             if (sync_after) {
                 bs_take_stream_wait_locked(sit->second);
@@ -2044,9 +2276,15 @@ extern "C" int bs_metal_handle_request(
                 return 0;
             }
             id<MTLBuffer> dbuf = [ctx->device newBufferWithLength:sizeof(BsSurfaceDesc) options:MTLResourceStorageModeShared];
+            if (!dbuf) {
+                bs_make_resp_hdr(hdr, out_hdr, BS_ERR_OUT_OF_MEMORY, 0);
+                pthread_mutex_unlock(&ctx->lock);
+                return 0;
+            }
             memcpy(dbuf.contents, payload, sizeof(BsSurfaceDesc));
             BsSurface sf;
             sf.handle = dbuf.gpuAddress;
+            sf.owner_client_id = client_id;
             sf.desc_buf = dbuf;
             ctx->surfaces[sf.handle] = sf;
             uint64_t *resp = (uint64_t *)calloc(1, sizeof(uint64_t));
@@ -2091,6 +2329,7 @@ extern "C" int bs_metal_handle_request(
             memset(abuf.contents, 0, abuf.length);
             BsArray arr;
             arr.array_id = ctx->next_array_id++;
+            arr.owner_client_id = client_id;
             arr.slab_id = 0;
             arr.gpu_va = abuf.gpuAddress;
             arr.width = w;

@@ -1190,7 +1190,35 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         }
     } else if (reason == DLL_PROCESS_DETACH) {
         if (g_cs_init && reserved == NULL) {
+            HANDLE threads[MAX_WLAN_CLIENTS];
+            DWORD tids[MAX_WLAN_CLIENTS];
+            HANDLE events[MAX_WLAN_CLIENTS];
+            int n = 0;
+
+            EnterCriticalSection(&g_clients_cs);
+            for (int i = 0; i < MAX_WLAN_CLIENTS; ++i) {
+                if (!g_clients[i].in_use) continue;
+                g_clients[i].closing = TRUE;
+                g_clients[i].callback = NULL;
+                g_clients[i].notif_source = 0;
+                flush_and_stop_client_locked(&g_clients[i], &threads[n], &tids[n], &events[n]);
+                g_clients[i].in_use = FALSE;
+                g_clients[i].closing = FALSE;
+                n++;
+            }
             memset(g_guid_map, 0, sizeof(g_guid_map));
+            LeaveCriticalSection(&g_clients_cs);
+
+            for (int i = 0; i < n; ++i) {
+                if (threads[i]) {
+                    if (tids[i] != GetCurrentThreadId()) {
+                        WaitForSingleObject(threads[i], 5000);
+                    }
+                    CloseHandle(threads[i]);
+                }
+                if (events[i]) CloseHandle(events[i]);
+            }
+
             DeleteCriticalSection(&g_clients_cs);
             g_cs_init = FALSE;
         }

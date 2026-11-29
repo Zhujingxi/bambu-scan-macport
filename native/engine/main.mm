@@ -16,10 +16,12 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <memory>
 
 static volatile sig_atomic_t g_running = 1;
 static int g_listen_fd = -1;
+static std::atomic<uint64_t> g_next_client_id{1};
 
 static void on_signal(int sig) {
     (void)sig;
@@ -35,12 +37,14 @@ static void on_signal(int sig) {
 typedef struct ClientArgs {
     std::shared_ptr<BsMetalContext> metal_ctx;
     int                            fd;
+    uint64_t                       client_id;
 } ClientArgs;
 
 static void *client_thread(void *arg) {
     ClientArgs *ca = (ClientArgs *)arg;
     auto metal_ctx = std::move(ca->metal_ctx);
     int fd = ca->fd;
+    uint64_t client_id = ca->client_id;
     delete ca;
 
     while (g_running) {
@@ -80,8 +84,9 @@ static void *client_thread(void *arg) {
         if (hdr.cmd == BS_CMD_PING) {
             out_hdr.status = BS_OK;
         } else if (hdr.cmd < 70u) {
-            bs_metal_handle_request(
+            bs_metal_handle_request_for_client(
                 metal_ctx.get(),
+                client_id,
                 &hdr,
                 payload,
                 hdr.payload_size,
@@ -93,7 +98,7 @@ static void *client_thread(void *arg) {
             uint32_t status = BS_ERR_NOT_SUPPORTED;
             void *resp = nullptr;
             uint32_t resp_len = 0;
-            bs_sr_handle_request(hdr.cmd, payload, hdr.payload_size, &status, &resp, &resp_len);
+            bs_sr_handle_request_for_client(client_id, hdr.cmd, payload, hdr.payload_size, &status, &resp, &resp_len);
             out_hdr.status = status;
             out_hdr.payload_size = resp_len;
             out_payload = (uint8_t *)resp;
@@ -124,6 +129,8 @@ static void *client_thread(void *arg) {
         }
     }
 
+    bs_metal_client_disconnect(metal_ctx.get(), client_id);
+    bs_sr_client_disconnect(client_id);
     close(fd);
     return nullptr;
 }
@@ -209,7 +216,8 @@ int main(int argc, char **argv) {
             }
             break;
         }
-        ClientArgs *ca = new (std::nothrow) ClientArgs{metal_ctx, cfd};
+        uint64_t cid = g_next_client_id.fetch_add(1, std::memory_order_relaxed);
+        ClientArgs *ca = new (std::nothrow) ClientArgs{metal_ctx, cfd, cid};
         if (!ca) {
             close(cfd);
             continue;

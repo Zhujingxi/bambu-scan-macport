@@ -47,8 +47,22 @@ struct MetalContext {
     bool                        available   = false;
 };
 
+struct SrInstanceKey {
+    uint64_t client_id;
+    uint64_t instance_id;
+    bool operator==(const SrInstanceKey &o) const {
+        return client_id == o.client_id && instance_id == o.instance_id;
+    }
+};
+
+struct SrInstanceKeyHash {
+    size_t operator()(const SrInstanceKey &k) const {
+        return std::hash<uint64_t>{}(k.client_id) ^ (std::hash<uint64_t>{}(k.instance_id) * 0x9e3779b97f4a7c15ull);
+    }
+};
+
 static std::mutex g_state_mutex;
-static std::unordered_map<uint64_t, SrInstance> g_instances;
+static std::unordered_map<SrInstanceKey, SrInstance, SrInstanceKeyHash> g_instances;
 static std::mutex g_metal_mutex;
 static MetalContext g_metal;
 
@@ -293,6 +307,10 @@ static bool ensure_metal_ready(void) {
 
         if (!g_metal.pso_u8_to_rgba16f || !g_metal.pso_nafnet_denoise ||
             !g_metal.pso_nafnet_detail || !g_metal.pso_resrgan_refine) {
+            g_metal.pso_u8_to_rgba16f  = nil;
+            g_metal.pso_nafnet_denoise = nil;
+            g_metal.pso_nafnet_detail  = nil;
+            g_metal.pso_resrgan_refine = nil;
             return false;
         }
 
@@ -772,7 +790,8 @@ static bool run_metal_resrgan(
 
 } /* namespace */
 
-extern "C" int bs_sr_handle_request(
+extern "C" int bs_sr_handle_request_for_client(
+    uint64_t    client_id,
     uint32_t    cmd,
     const void *req,
     uint32_t    req_len,
@@ -813,7 +832,7 @@ extern "C" int bs_sr_handle_request(
 
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
-                g_instances[inst.instance_id] = std::move(inst);
+                g_instances[SrInstanceKey{client_id, inst.instance_id}] = std::move(inst);
             }
             /* Warm up Metal device if enabled (ignores failure so CPU fallback still works) */
             (void)should_use_metal(0u);
@@ -832,7 +851,7 @@ extern "C" int bs_sr_handle_request(
             uint32_t model_kind = proc.model_kind;
             if (model_kind == 0) {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
-                auto it = g_instances.find(proc.instance_id);
+                auto it = g_instances.find(SrInstanceKey{client_id, proc.instance_id});
                 if (it != g_instances.end()) model_kind = it->second.model_kind;
             }
             if (model_kind != BS_SR_MODEL_NAFNET && model_kind != BS_SR_MODEL_RESRGAN) {
@@ -938,7 +957,7 @@ extern "C" int bs_sr_handle_request(
             std::memcpy(&instance_id, req, sizeof(instance_id));
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
-                g_instances.erase(instance_id);
+                g_instances.erase(SrInstanceKey{client_id, instance_id});
             }
             *out_status = BS_OK;
             return 0;
@@ -947,5 +966,27 @@ extern "C" int bs_sr_handle_request(
         default:
             *out_status = BS_ERR_NOT_SUPPORTED;
             return 0;
+    }
+}
+
+extern "C" int bs_sr_handle_request(
+    uint32_t    cmd,
+    const void *req,
+    uint32_t    req_len,
+    uint32_t   *out_status,
+    void      **out_resp,
+    uint32_t   *out_resp_len
+) {
+    return bs_sr_handle_request_for_client(0, cmd, req, req_len, out_status, out_resp, out_resp_len);
+}
+
+extern "C" void bs_sr_client_disconnect(uint64_t client_id) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    for (auto it = g_instances.begin(); it != g_instances.end(); ) {
+        if (it->first.client_id == client_id) {
+            it = g_instances.erase(it);
+        } else {
+            ++it;
+        }
     }
 }

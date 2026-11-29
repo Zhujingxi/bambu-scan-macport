@@ -2,6 +2,7 @@
  * Wine 11 dlopens libMoltenVK.dylib and dlsyms vkGetInstanceProcAddr, vkGetDeviceProcAddr and (to pick
  * VK_EXT_metal_surface) vkCreateMetalSurfaceEXT. It also resolves instance functions with a NULL instance
  * or before their extension is enabled: MoltenVK returns them anyway, a Mesa ICD returns NULL. */
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -18,25 +19,31 @@ PFN_vkVoidFunction vk_icdGetInstanceProcAddr(void *instance, const char *name);
 
 /* Mesa's instance-level entry points are the same for every instance, so a private instance with every
  * extension enabled can resolve them all */
+static void *g_helper_instance;
+static pthread_once_t g_helper_once = PTHREAD_ONCE_INIT;
+
+static void init_helper_instance(void)
+{
+    struct ext_props props[64];
+    const char *names[64];
+    uint32_t count = 64;
+    struct { uint32_t sType; const void *pNext; uint32_t flags; const void *app; uint32_t layers;
+             const char *const *layer_names; uint32_t exts; const char *const *ext_names; }
+        info = { 1 /* VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO */, NULL, 0, NULL, 0, NULL, 0, NULL };
+    PFN_enum_exts enum_exts = (PFN_enum_exts)vk_icdGetInstanceProcAddr(NULL, "vkEnumerateInstanceExtensionProperties");
+    PFN_create_instance create = (PFN_create_instance)vk_icdGetInstanceProcAddr(NULL, "vkCreateInstance");
+    if (!enum_exts || !create) return;
+    if (enum_exts(NULL, &count, props) < 0) count = 0;
+    for (uint32_t i = 0; i < count; i++) names[i] = props[i].name;
+    info.exts = count;
+    info.ext_names = names;
+    if (create(&info, NULL, &g_helper_instance)) g_helper_instance = NULL;
+}
+
 static void *helper_instance(void)
 {
-    static void *instance;
-    if (!instance) {
-        static struct ext_props props[64];
-        static const char *names[64];
-        uint32_t count = 64;
-        struct { uint32_t sType; const void *pNext; uint32_t flags; const void *app; uint32_t layers;
-                 const char *const *layer_names; uint32_t exts; const char *const *ext_names; }
-            info = { 1 /* VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO */ };
-        PFN_enum_exts enum_exts = (PFN_enum_exts)vk_icdGetInstanceProcAddr(NULL, "vkEnumerateInstanceExtensionProperties");
-        PFN_create_instance create = (PFN_create_instance)vk_icdGetInstanceProcAddr(NULL, "vkCreateInstance");
-        if (enum_exts(NULL, &count, props) < 0) count = 0;
-        for (uint32_t i = 0; i < count; i++) names[i] = props[i].name;
-        info.exts = count;
-        info.ext_names = names;
-        if (create(&info, NULL, &instance)) instance = NULL;
-    }
-    return instance;
+    pthread_once(&g_helper_once, init_helper_instance);
+    return g_helper_instance;
 }
 
 EXPORT PFN_vkVoidFunction vkGetInstanceProcAddr(void *instance, const char *name)
