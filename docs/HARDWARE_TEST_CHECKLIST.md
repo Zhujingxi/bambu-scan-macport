@@ -1,7 +1,7 @@
 # Bambu Scan macOS Hardware Test & Pre-Flight Runbook
 
 Practical pre-flight and hardware bring-up checklist for **Bambu Scan on Apple Silicon** (`io.github.bambus1.macport`).  
-Validated target configuration: **M4 Mac mini (`Mac16,10`)** with wired Ethernet (`en0`) + Wi-Fi 6 (`en1`), macOS 14.0+ (`LSMinimumSystemVersion` = `14.0`), Metal 3 GPU, and Rosetta 2.
+Reference hardware for this checklist is an **M4 Mac mini (`Mac16,10`)** with wired Ethernet (`en0`), Wi-Fi 6 (`en1`), a Metal 3 GPU, and Rosetta 2. See the [README requirements](../README.md#requirements) for macOS compatibility with the packaged app.
 
 > **Scope & Isolation Guarantee**: All mutable runtime state, extracted Windows binaries, Wine prefix, WLAN profiles, logs, and Metal shader caches stay strictly inside `~/Library/Application Support/BambuScan/`. Wine `Z:\` points to an empty `RestrictedRoot/` directory rather than `/`.
 
