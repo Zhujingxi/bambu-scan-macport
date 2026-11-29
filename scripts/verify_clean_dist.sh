@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="$ROOT/dist/Bambu Scan (macport).app"
-DMG_PATH="$ROOT/dist/BambuScan-0.1.1-arm64.dmg"
+DMG_PATH="$ROOT/dist/BambuScan-0.1.2-arm64.dmg"
 REPO_ONLY=0
 ALLOW_PARTIAL="${ALLOW_PARTIAL:-0}"
 

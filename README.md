@@ -103,7 +103,7 @@ A full DMG build requires an Apple Silicon Mac with Xcode Command Line Tools and
 Check your active SDK with `xcrun --sdk macosx --show-sdk-version`. A clean build using the standalone Command Line Tools with SDK `26.4.1` passed the DMG audit and headless smoke test. For that DMG, `vtool -show-build` reported a minimum of macOS `14.0` for `BambuScanLauncher` and `26.0` for `bambuscan-engine` and `bambuscan-ptx-compile`.
 
 ```bash
-# Build all components and package dist/BambuScan-0.1.1-arm64.dmg
+# Build all components and package dist/BambuScan-0.1.2-arm64.dmg
 # (runs scripts/build_all.sh internally)
 ./scripts/build_dmg.sh
 

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="0.1.1"
+VERSION="0.1.2"
 APP_NAME="Bambu Scan (macport).app"
 DIST_DIR="$ROOT/dist"
 BUILD_DIR="$ROOT/build"
