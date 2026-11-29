@@ -1,0 +1,13 @@
+--- a/src/gallium/drivers/zink/zink_kopper.c
++++ b/src/gallium/drivers/zink/zink_kopper.c
+@@ -345,6 +345,10 @@
+          cswap->scci.imageExtent.width = cdt->caps.currentExtent.width;
+          cswap->scci.imageExtent.height = cdt->caps.currentExtent.height;
+       }
++      if (cdt->type == KOPPER_WIN32) {
++         cswap->scci.imageExtent.width = MAX2(cswap->scci.imageExtent.width, 1);
++         cswap->scci.imageExtent.height = MAX2(cswap->scci.imageExtent.height, 1);
++      }
+       break;
+    case KOPPER_WAYLAND:
+       /* On Wayland, currentExtent is the special value (0xFFFFFFFF, 0xFFFFFFFF), indicating that the

@@ -48,11 +48,12 @@ $(TARBALL):
 	echo "$(MESA_SHA256)  $@.tmp" | shasum -a 256 -c -
 	mv $@.tmp $@
 
-$(SRC)/.extracted: $(TARBALL) kk-residency.patch shaderimage-unsized.patch
+$(SRC)/.extracted: $(TARBALL) kk-residency.patch shaderimage-unsized.patch win32-swapchain-extent.patch
 	rm -rf $(SRC)
 	tar xzf $(TARBALL) -C build
 	patch -d $(SRC) -p1 --quiet < kk-residency.patch
 	patch -d $(SRC) -p1 --quiet < shaderimage-unsized.patch
+	patch -d $(SRC) -p1 --quiet < win32-swapchain-extent.patch
 	touch $@
 
 $(VENV)/bin/meson:

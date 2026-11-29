@@ -1,4 +1,4 @@
-/* vcomp140.dll proxy: forwards exports to Wine's vcomp.dll (vcomp140.def) with two fixes:
+/* vcomp140.dll proxy: forwards exports to Wine's vcomp.dll (vcomp140.def) with compatibility fixes:
  * 1. Newer MSVC (/openmp) sets bit 0x20 (FLAGS_CHUNKED) in _vcomp_for_dynamic_init flags (e.g.
  *    0x62 = INCREMENT|0x20|DYNAMIC, 0x22 = 0x20|DYNAMIC, 0x63 = INCREMENT|0x20|GUIDED). Wine 11
  *    only masks off 0x40, logs "unsupported flags", and falls back to GUIDED. For schedule(dynamic)
@@ -8,7 +8,9 @@
  * 2. Implements the 64-bit schedule(dynamic) loop pair (_i8), which Wine 11 leaves as aborting
  *    stubs. core_grail.dll and post_vale.dll call them while saving a scan. They are mapped onto
  *    Wine's 32-bit scheduler in index space: index i stands for iterations [i*k, i*k+k-1], with
- *    k = 1 unless the loop has more than 2^32 iterations. */
+ *    k = 1 unless the loop has more than 2^32 iterations.
+ * 3. Serialize nested OpenMP regions. Wine creates a worker team for each parent thread during
+ *    texture mapping, oversubscribing the CPU under Rosetta. Top-level regions still run in parallel. */
 #include <windows.h>
 #include <stdint.h>
 
@@ -53,6 +55,11 @@ static BOOL ensure_resolved(void)
 {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     return InitOnceExecuteOnce(&once, resolve, NULL, NULL);
+}
+
+void __cdecl bs_omp_set_nested(int nested)
+{
+    (void)nested;
 }
 
 static struct loops *get_loops(void)
