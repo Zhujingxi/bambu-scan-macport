@@ -11,30 +11,40 @@ enum CLIHandler {
             exit(0)
         }
 
-        if let idx = args.firstIndex(of: "--import-installer") {
-            let pathIdx = idx + 1
-            guard pathIdx < args.count else {
+        if args.first == "--import-installer" {
+            guard args.count > 1, !args[1].isEmpty, !args[1].hasPrefix("--") else {
                 writeError("Missing <path-to-exe> after --import-installer")
                 exit(2)
             }
-            let exeURL = URL(fileURLWithPath: args[pathIdx])
-            let verifySHA = !args.contains("--no-verify")
-            let includeFirmware = !args.contains("--skip-firmware")
-            var destDir = AppPaths.shared.extractedAppDir
-            var explicitOut = false
-            if let outIdx = args.firstIndex(of: "--out"), outIdx + 1 < args.count {
-                destDir = URL(fileURLWithPath: args[outIdx + 1], isDirectory: true)
-                explicitOut = true
+            let exeURL = URL(fileURLWithPath: args[1])
+            var verifySHA = true
+            var includeFirmware = true
+            var output: URL?
+            var options = args.dropFirst(2).makeIterator()
+            while let option = options.next() {
+                switch option {
+                case "--no-verify": verifySHA = false
+                case "--skip-firmware": includeFirmware = false
+                case "--out":
+                    guard output == nil, let path = options.next(), !path.isEmpty, !path.hasPrefix("--") else {
+                        writeError("--out requires one destination directory")
+                        exit(2)
+                    }
+                    output = URL(fileURLWithPath: path, isDirectory: true)
+                default:
+                    writeError("Unknown installer option: \(option)")
+                    exit(2)
+                }
             }
 
             do {
-                if !explicitOut {
+                if output == nil {
                     try AppPaths.shared.ensureBaseDirectories()
                 }
-                let fwDest = explicitOut ? nil : AppPaths.shared.programDataBambuScanDir
+                let fwDest = output == nil ? AppPaths.shared.programDataBambuScanDir : nil
                 let result = try NSISExtractor.extractInstaller(
                     at: exeURL,
-                    to: destDir,
+                    to: output ?? AppPaths.shared.extractedAppDir,
                     verifySHA256: verifySHA,
                     includeFirmware: includeFirmware,
                     firmwareDestDir: fwDest
@@ -54,7 +64,7 @@ enum CLIHandler {
             }
         }
 
-        if args.contains("--reset-app-data") {
+        if args == ["--reset-app-data"] {
             do {
                 try WineManager.shared.resetAppData()
                 print("Removed \(AppPaths.shared.baseDir.path)")
@@ -65,7 +75,7 @@ enum CLIHandler {
             }
         }
 
-        if args.contains("--headless-smoke") {
+        if args == ["--headless-smoke"] {
             do {
                 let lines = try WineManager.shared.runHeadlessSmoke()
                 for line in lines {

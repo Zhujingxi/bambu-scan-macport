@@ -57,7 +57,7 @@ static void click(LONG x, LONG y) {
 }
 
 // Search under each visible top-level window: Wine's UIA root doesn't list app windows.
-static IUIAutomationElement *find_by_name(const wchar_t *want) {
+static IUIAutomationElement *find_by_name(const wchar_t *want, POINT *offset) {
     IUIAutomationCondition *all = NULL;
     g_uia->CreateTrueCondition(&all);
     IUIAutomationElement *hit = NULL;
@@ -71,6 +71,15 @@ static IUIAutomationElement *find_by_name(const wchar_t *want) {
             arr->GetElement(i, &e); e->get_CurrentName(&name);
             if (name && wcsstr(name, want)) hit = e; else e->Release();
             SysFreeString(name);
+        }
+        if (hit) {
+            RECT physical, reported;
+            if (GetWindowRect(h, &physical) && SUCCEEDED(top->get_CurrentBoundingRectangle(&reported))
+                && physical.right - physical.left == reported.right - reported.left
+                && physical.bottom - physical.top == reported.bottom - reported.top) {
+                offset->x = physical.left - reported.left;
+                offset->y = physical.top - reported.top;
+            }
         }
         if (arr) arr->Release();
         top->Release();
@@ -144,14 +153,15 @@ int wmain(int argc, wchar_t **argv) {
         return SendMessageW((HWND)(ULONG_PTR)wcstoull(argv[2], NULL, 16), WM_SETTEXT, 0, (LPARAM)argv[3]) ? 0 : 5;
     }
     if (!wcscmp(argv[1], L"invoke") && argc > 2) {
-        IUIAutomationElement *e = find_by_name(argv[2]);
+        POINT offset = {};
+        IUIAutomationElement *e = find_by_name(argv[2], &offset);
         if (!e) { fwprintf(stderr, L"not found: %ls\n", argv[2]); return 4; }
         print_el(e, 0);
         IUIAutomationInvokePattern *ip = NULL;
         e->GetCurrentPatternAs(UIA_InvokePatternId, IID_IUIAutomationInvokePattern, (void **)&ip);
         if (ip && SUCCEEDED(ip->Invoke())) { wprintf(L"invoked\n"); return 0; }
         RECT r; e->get_CurrentBoundingRectangle(&r);   // fall back to a real click at the element's center
-        click((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        click((r.left + r.right) / 2 + offset.x, (r.top + r.bottom) / 2 + offset.y);
         wprintf(L"clicked\n");
         return 0;
     }

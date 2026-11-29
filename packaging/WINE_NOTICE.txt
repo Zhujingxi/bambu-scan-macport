@@ -5,6 +5,12 @@ GNU Lesser General Public License, version 2.1 or later (full text below).
 Corresponding source: https://dl.winehq.org/wine/source/11.0/ and https://gitlab.winehq.org/wine/wine/-/tree/wine-11.0
 This wrapper's replacement DLLs (wine-dlls/ in https://github.com/Zhujingxi/bambu-scan-macport) are its own code.
 
+The packaged WineHQ 11.0 x64 kernelbase.dll has one source-level change. In
+dlls/kernelbase/file.c, FindFirstFileExW opens info->handle with
+FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE. This lets Bambu Scan
+move an unpacked subproject while its directory enumeration is still open.
+tools/fix_wine_directory_sharing.py applies this change to the identified WineHQ build.
+
 		  GNU LESSER GENERAL PUBLIC LICENSE
 		       Version 2.1, February 1999
 

@@ -3,6 +3,7 @@ usage: make_test_data.py <outdir>  -> torus_noisy.obj (40k tris, mm units), sphe
 import math, random, sys, os
 
 out = sys.argv[1]
+os.makedirs(out, exist_ok=True)
 random.seed(1)
 
 # Noisy torus: R=40 mm, r=15 mm, 200x100 grid -> 40,000 triangles

@@ -27,6 +27,7 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$DMG_STAGE"
 
 cp -f "$ROOT/packaging/Info.plist" "$APP_DIR/Contents/Info.plist"
 cp -f "$BUILD_DIR/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+install -m 755 "$ROOT/packaging/bambu-scan-open-studio" "$APP_DIR/Contents/Resources/"
 cp -f "$BUILD_DIR/bin/BambuScanLauncher" "$APP_DIR/Contents/MacOS/BambuScanLauncher"
 chmod 755 "$APP_DIR/Contents/MacOS/BambuScanLauncher"
 
@@ -50,6 +51,7 @@ if [[ -d "$WINE_SRC" ]]; then
   echo "==> Bundling and trimming Wine runtime from $WINE_SRC"
   WINE_DEST="$APP_DIR/Contents/Resources/wine"
   ditto "$WINE_SRC" "$WINE_DEST"
+  python3 "$ROOT/tools/fix_wine_directory_sharing.py" "$WINE_DEST/lib/wine/x86_64-windows/kernelbase.dll"
   cp -f "$ROOT/packaging/WINE_NOTICE.txt" "$WINE_DEST/"
 
   # Remove optional Wine installers and any graphics overrides in the source runtime.

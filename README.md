@@ -39,7 +39,9 @@ Tested with Bambu Scan `01.00.00.50` on Apple Silicon (macOS 14+).
 3. Open **Bambu Scan**. On first launch, the setup wizard lets you download `Bambu_Scan_01.00.00.50_public_win64.exe` from Bambu Lab or pick a local copy (a file in `~/Downloads` is detected automatically).
 4. Allow **Location** and **Local Network** access when macOS asks, then connect to the scanner over Wi-Fi.
 
-Exports saved to `D:\` appear in `~/Library/Application Support/BambuScan/SharedExports/`, and projects in `E:\` are stored in `~/Library/Application Support/BambuScan/UserFiles/Documents/`.
+Exports saved to `D:\` appear in `~/Library/Application Support/BambuScan/SharedExports/`. Files explicitly saved to `E:\` appear in `~/Library/Application Support/BambuScan/UserFiles/Documents/`. To find projects created from **My project**, also check `~/Library/Application Support/BambuScan/WinePrefix/drive_c/users/<username>/Documents/BambuScan/Projects/`. Each project has a `project.bspr` and companion scan data. Back up its entire directory.
+
+**Export to Bambu Studio** opens the exported OBJ files in the installed macOS Bambu Studio. Restart Bambu Scan after installing Studio so the launcher can detect it.
 
 ## Usage
 
@@ -60,7 +62,7 @@ Normally you just open **Bambu Scan** from `/Applications`. The menu bar icon op
 
 ### Reset and import again
 
-Deletes `~/Library/Application Support/BambuScan/` (back up `SharedExports/` first) so the setup wizard runs again on next launch:
+Deletes `~/Library/Application Support/BambuScan/` so the setup wizard runs again on next launch. Back up your project directories and exports first.
 
 ```bash
 "/Applications/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher" --reset-app-data
@@ -68,7 +70,7 @@ Deletes `~/Library/Application Support/BambuScan/` (back up `SharedExports/` fir
 
 ### Uninstall
 
-Back up `~/Library/Application Support/BambuScan/SharedExports/`, then remove the app and its data:
+Back up your project directories and exports, then remove the app and its data.
 
 ```bash
 "/Applications/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher" --reset-app-data
@@ -119,7 +121,9 @@ Bambu Scan doesn't work on macOS under plain Wine. This repo fixes each problem:
 | VRAM check fails on Unified Memory | Replacement `gpu_info.dll` reporting Unified Memory capacity | [`wine-dlls/gpu_info/`](wine-dlls/gpu_info/) |
 | Missing C11 threading symbols under Wine | Minimal `vcruntime140_threads.dll` backed by Win32 primitives | [`wine-dlls/vcruntime140_threads/`](wine-dlls/vcruntime140_threads/) |
 
-The hardware test checklist is in [`docs/`](docs/).
+The packaged Wine runtime fixes an issue that could leave an imported `.bssub` subproject empty. If you encountered this with an earlier build, reopen your original `.bssub` in the updated build and check the point or triangle count. Custom Wine builds can check directory rename support with `tests/gui_harness/dirrename.c`.
+
+See the [offline functional test results](docs/OFFLINE_TEST_RESULTS.md) and the [hardware test checklist](docs/HARDWARE_TEST_CHECKLIST.md).
 
 ## License
 

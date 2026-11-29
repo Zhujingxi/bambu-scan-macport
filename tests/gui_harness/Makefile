@@ -11,14 +11,18 @@ GLBENCH := $(OUT_DIR)/glbench.exe
 FBOPROBE := $(OUT_DIR)/fboprobe.exe
 VKFMTPROBE := $(OUT_DIR)/vkfmtprobe.exe
 DXGIPROBE := $(OUT_DIR)/dxgiprobe.exe
+DIRRENAME := $(OUT_DIR)/dirrename.exe
 GSTEST := $(OUT_DIR)/gstest.exe
 
-EXES := $(GLPROBE) $(VCOMP_TEST) $(WSHOT) $(WUIA) $(THREADTOP) $(GLBENCH) $(FBOPROBE) $(VKFMTPROBE) $(DXGIPROBE) $(GSTEST)
+EXES := $(GLPROBE) $(VCOMP_TEST) $(WSHOT) $(WUIA) $(THREADTOP) $(GLBENCH) $(FBOPROBE) $(VKFMTPROBE) $(DXGIPROBE) $(GSTEST) $(DIRRENAME)
 
 all: $(EXES)
 
 $(OUT_DIR):
 	mkdir -p $(OUT_DIR)
+
+$(DIRRENAME): dirrename.c | $(OUT_DIR)
+	$(MINGW_CC) -O2 -Wall $< -o $@
 
 $(GLPROBE): glprobe.c | $(OUT_DIR)
 	$(MINGW_CC) -O2 -Wall glprobe.c -o $(GLPROBE) -lopengl32 -lgdi32 -luser32

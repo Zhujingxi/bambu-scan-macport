@@ -287,7 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Reset & Remove All Bambu Scan App Data?"
-        alert.informativeText = "This shuts down Wine and the Metal compute engine, then deletes ~/Library/Application Support/BambuScan/ (extracted application, Wine prefix, WLAN profiles, logs, and shader cache). SharedExports/ will also be removed—back up any exported scans first."
+        alert.informativeText = "This shuts down Wine and the Metal compute engine and deletes ~/Library/Application Support/BambuScan/, including saved projects and exports. Before resetting, back up each complete project folder from WinePrefix/drive_c/users/<username>/Documents/BambuScan/Projects/ and any files you need from SharedExports/ and UserFiles/."
         alert.addButton(withTitle: "Remove App Data & Quit")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }

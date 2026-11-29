@@ -5,9 +5,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 WINE_ROOT="${WINE_ROOT:-$HOME/Library/Application Support/BambuScan/BuildCache/Wine/Wine Stable.app/Contents/Resources/wine}"
 
-WINE_USER_DIR="/tmp/bs_wine_$(id -u)"
+WINE_USER_DIR="$(mktemp -d /tmp/bs_wine_XXXXXX)"
 OVERLAY_DIR="$WINE_USER_DIR/runtime"
-mkdir -p "$WINE_USER_DIR"
+trap 'rm -rf "$WINE_USER_DIR"' EXIT
 export WINEPREFIX="${WINEPREFIX:-$WINE_USER_DIR/prefix}"
 
 # Prepare a lightweight APFS/symlink Wine runtime overlay so our custom builtin
@@ -82,11 +82,12 @@ WINE_SERVER="$OVERLAY_DIR/bin/wineserver"
 export WINESERVER="$WINE_SERVER"
 # mscoree/mshtml off: a fresh prefix otherwise blocks on a hidden Mono/Gecko install prompt.
 export WINEDLLOVERRIDES="wlanapi=b;mscoree,mshtml=;winemenubuilder.exe=d"
-export BAMBUSCAN_ENGINE_SOCK="/tmp/bambuscan_wlan_test_$$.sock"
+export BAMBUSCAN_ENGINE_SOCK="$WINE_USER_DIR/wlan.sock"
+export BAMBUSCAN_WLAN_SOCK="$BAMBUSCAN_ENGINE_SOCK"
 export WINEDEBUG="${WINEDEBUG:--all,warn+heap}"  # warn+heap: disables LFH + tail-checks, so HeapValidate catches overflows
 
 rm -f "$BAMBUSCAN_ENGINE_SOCK"
-DAEMON_LOG="/tmp/bambuscan_wlan_daemon_$$.log"
+DAEMON_LOG="$WINE_USER_DIR/daemon.log"
 
 "$SCRIPT_DIR/build/wlan_daemon" --socket "$BAMBUSCAN_ENGINE_SOCK" </dev/null >"$DAEMON_LOG" 2>&1 &
 DPID=$!
@@ -94,7 +95,7 @@ DPID=$!
 cleanup() {
     kill -TERM "$DPID" 2>/dev/null || true
     wait "$DPID" 2>/dev/null || true
-    rm -f "$BAMBUSCAN_ENGINE_SOCK" "$DAEMON_LOG"
+    rm -rf "$WINE_USER_DIR"
 }
 trap cleanup EXIT
 
@@ -111,7 +112,7 @@ if [ ! -S "$BAMBUSCAN_ENGINE_SOCK" ]; then
     exit 1
 fi
 
-"$WINE_BIN" "$SCRIPT_DIR/build/wlan_test.exe"
-rc=$?
+rc=0
+"$WINE_BIN" "$SCRIPT_DIR/build/wlan_test.exe" || rc=$?
 "$WINE_SERVER" -w || true
 exit $rc

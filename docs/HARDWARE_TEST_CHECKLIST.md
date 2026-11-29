@@ -311,7 +311,7 @@ While the app runs, `ioreg -p IOService -l -w0 -r -n "Bambu Lab S1"` shows `wine
 
 ### Clean Reset (If Needed)
 
-Back up anything needed from `SharedExports/` and `UserFiles/`, then either click **Reset / Remove App Data...** in the Bambu Scan menu bar or run:
+Back up each complete project directory under `WinePrefix/drive_c/users/<username>/Documents/BambuScan/Projects/` along with any files needed from `SharedExports/` and `UserFiles/`. Then either click **Reset / Remove App Data...** in the Bambu Scan menu bar or run:
 
 ```bash
 "./dist/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher" --reset-app-data

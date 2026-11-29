@@ -185,10 +185,13 @@ int main(void)
             sum = sum * 31 + px[j * 4] + (px[j * 4 + 1] << 8) + (px[j * 4 + 2] << 16);
             lit += px[j * 4] > 13 || px[j * 4 + 1] > 13 || px[j * 4 + 2] > 13;
         }
-        printf("%-10s glerr=0x%x lit=%d hash=%08lx\n", tests[i].name, glGetError(), lit, sum & 0xffffffff);
-        failed += lit == 0;
+        GLenum error = glGetError();
+        printf("%-10s glerr=0x%x lit=%d hash=%08lx\n", tests[i].name, error, lit, sum & 0xffffffff);
+        failed += lit == 0 || error != GL_NO_ERROR;
         snprintf(path, sizeof(path), "gstest_%s.rgba", tests[i].name);
-        if ((f = fopen(path, "wb"))) { fwrite(px, 1, sizeof(px), f); fclose(f); }
+        f = fopen(path, "wb");
+        if (!f) { perror(path); return 1; }
+        if (fwrite(px, 1, sizeof(px), f) != sizeof(px) || fclose(f) != 0) { perror(path); return 1; }
     }
     printf(failed ? "FAILED\n" : "done\n");
     return failed != 0;

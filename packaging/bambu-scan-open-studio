@@ -1,0 +1,14 @@
+#!/bin/bash
+set -eu
+models=()
+for model in "$@"; do
+    model=${model//\\//}
+    case "$model" in
+        [Cc]:/*.[Oo][Bb][Jj]) model="${WINEPREFIX:?}/drive_c/${model:3}" ;;
+        *) exit 2 ;;
+    esac
+    [[ -f "$model" ]] || exit 1
+    models+=("$model")
+done
+[[ ${#models[@]} -gt 0 ]] || exit 2
+exec /usr/bin/open -b com.bambulab.bambu-studio "${models[@]}"

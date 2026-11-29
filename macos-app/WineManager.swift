@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import Metal
@@ -143,6 +144,23 @@ final class WineManager: @unchecked Sendable {
         }
 
         try applyFilesystemHygiene()
+        try syncStudioHelper()
+    }
+
+    private func syncStudioHelper() throws {
+        guard let helper = Bundle.main.url(forResource: "bambu-scan-open-studio", withExtension: nil) else { return }
+        let fm = FileManager.default
+        let folder = paths.winePrefixDir.appendingPathComponent("drive_c/Program Files/Bambu Studio")
+        let executable = folder.appendingPathComponent("bambu-studio.exe")
+        let installed = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.bambulab.bambu-studio") != nil
+        if let link = try? fm.destinationOfSymbolicLink(atPath: executable.path) {
+            guard link.hasSuffix("/Contents/Resources/bambu-scan-open-studio") else { return }
+            if installed && link == helper.path { return }
+            try fm.removeItem(at: executable)
+        }
+        guard installed, !fm.fileExists(atPath: executable.path) else { return }
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: executable, withDestinationURL: helper)
     }
 
     /// Ensures:
@@ -390,6 +408,7 @@ final class WineManager: @unchecked Sendable {
                 "vcruntime140_threads.dll",
                 "vcomp140.dll",
                 "winusb.dll",
+                "kernelbase.dll",
                 "setupapi.dll",
                 "setupapw.dll",
                 "advapi32.dll",
@@ -609,10 +628,10 @@ final class WineManager: @unchecked Sendable {
                 kill(activeEngine.processIdentifier, SIGKILL)
             }
         } else if let pidStr = try? String(contentsOf: paths.enginePidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-                  let pid = Int32(pidStr), pid > 0 {
+                  let pid = Int32(pidStr), pid > 0, engineSocketPID() == pid {
             kill(pid, SIGTERM)
             Thread.sleep(forTimeInterval: 0.3)
-            kill(pid, SIGKILL)
+            if engineSocketPID() == pid { kill(pid, SIGKILL) }
         }
 
         try? FileManager.default.removeItem(at: paths.wlanSocketURL)
@@ -632,10 +651,18 @@ final class WineManager: @unchecked Sendable {
         guard let fd = connectUnixSocket(path: path) else { return false }
         defer { Darwin.close(fd) }
 
+        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0 else { return false }
         let hdr = encodeHeader(cmd: 2) // BS_CMD_PING
-        guard writeFull(fd: fd, bytes: hdr) else { return true } // Connected cleanly even if peer only tests accept
-        guard let resp = readExact(fd: fd, count: 32) else { return true }
-        return readLE32(resp, at: 0) == 0x42534331
+        return writeFull(fd: fd, bytes: hdr) && readExact(fd: fd, count: hdr.count) == hdr
+    }
+
+    private func engineSocketPID() -> pid_t? {
+        guard let fd = connectUnixSocket(path: paths.engineSocketPath) else { return nil }
+        defer { Darwin.close(fd) }
+        var pid: pid_t = 0
+        var length = socklen_t(MemoryLayout.size(ofValue: pid))
+        return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 ? pid : nil
     }
 
     private func queryWlanEnumInterfaces(socketPath: String) throws -> (count: UInt32, bsdName: String, locAuth: UInt32) {

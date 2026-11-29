@@ -39,9 +39,11 @@ int main(int argc, char **argv) {
         HDC wdc = GetWindowDC(hwnd); ok = BitBlt(mem, 0, 0, w, h, wdc, 0, 0, SRCCOPY); ReleaseDC(hwnd, wdc);
     } else ok = BitBlt(mem, 0, 0, w, h, scr, r.left, r.top, SRCCOPY);
     printf("rect=%ld,%ld %dx%d ok=%d\n", r.left, r.top, w, h, ok);
+    if (!bmp || !bits || !ok) return 4;
     FILE *f = fopen(argv[1], "wb"); if (!f) return 4;
     BITMAPFILEHEADER fh = {0}; DWORD sz = (DWORD)w * h * 4;
     fh.bfType = 0x4D42; fh.bfOffBits = sizeof fh + sizeof bi.bmiHeader; fh.bfSize = fh.bfOffBits + sz;
-    fwrite(&fh, sizeof fh, 1, f); fwrite(&bi.bmiHeader, sizeof bi.bmiHeader, 1, f); fwrite(bits, sz, 1, f); fclose(f);
-    return 0;
+    ok = fwrite(&fh, sizeof fh, 1, f) == 1 && fwrite(&bi.bmiHeader, sizeof bi.bmiHeader, 1, f) == 1 &&
+         fwrite(bits, sz, 1, f) == 1;
+    return fclose(f) == 0 && ok ? 0 : 4;
 }
