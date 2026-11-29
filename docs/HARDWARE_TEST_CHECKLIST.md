@@ -25,7 +25,7 @@ Reference hardware for this checklist is an **M4 Mac mini (`Mac16,10`)** with wi
    - **Wi-Fi Location:** `Authorized` (click **Grant...** if prompted; see Section 3)
 3. Acquire and import the installer:
    - Download `Bambu_Scan_01.00.00.50_public_win64.exe` from `https://bambulab.com/en/download/bambu-scan` (click **Open Bambu Lab Download Page...** to open it in your browser).
-   - Click **Choose Local Installer (.exe)...** and manually select the downloaded `.exe` file. The Setup window verifies its SHA-256 and imports it (it does not download automatically or scan `~/Downloads`).
+   - Click **Choose Local Installer (.exe)...** and select the downloaded `.exe` file to start extraction.
 
 ### Option B: CLI Import
 
