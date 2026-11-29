@@ -1,10 +1,8 @@
 name: Build installer
 
 on:
-  pull_request:
   push:
-    branches: [main]
-  workflow_dispatch:
+    tags: ['**']
 
 permissions:
   contents: read
