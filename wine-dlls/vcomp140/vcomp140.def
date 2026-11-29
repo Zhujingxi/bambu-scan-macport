@@ -1,5 +1,5 @@
 ; Generated from Wine 11.0 vcomp140.spec. Everything forwards to Wine's vcomp.dll (same code, one
-; shared thread state) except the 64-bit dynamic loop pair, which Wine stubs out (see vcomp140.c).
+; shared thread state) except for the compatibility fixes implemented in vcomp140.c.
 LIBRARY vcomp140.dll
 EXPORTS
     C2VectParallel = vcomp120.C2VectParallel
@@ -109,7 +109,7 @@ EXPORTS
     omp_set_dynamic = vcomp.omp_set_dynamic
     omp_set_lock = vcomp.omp_set_lock
     omp_set_nest_lock = vcomp.omp_set_nest_lock
-    omp_set_nested = vcomp.omp_set_nested
+    omp_set_nested = bs_omp_set_nested
     omp_set_num_threads = vcomp.omp_set_num_threads
     omp_test_lock = vcomp.omp_test_lock
     omp_test_nest_lock = vcomp.omp_test_nest_lock

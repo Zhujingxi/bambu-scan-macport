@@ -443,6 +443,9 @@ final class WineManager: @unchecked Sendable {
 
     /// Environment for the chosen Mesa build.
     private func mesaEnvironment(_ env: inout [String: String]) {
+        // With glthread every glGet* costs two wineserver calls (thrd_equal -> GetThreadId). The app reads
+        // GL_VIEWPORT once per projected point on the UI thread, which froze Feature fitting for ~50 s
+        env["mesa_glthread"] = "false"
         guard let mesaDir = bundledMesaDir, mesaDir.lastPathComponent == "mesa-kk" else {
             env["GALLIUM_DRIVER"] = "llvmpipe"
             return

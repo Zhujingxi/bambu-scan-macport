@@ -7,8 +7,12 @@
 //   wuia close <hwnd-hex>        post WM_CLOSE to a top-level window
 //   wuia move <hwnd> x y w h     reposition/resize a top-level window
 //   wuia invoke <name>           Invoke (or click) the first element whose Name contains <name>
+//   wuia pinvoke <name>          posted click on the first element whose Name contains <name> (no foreground needed)
 //   wuia click <x> <y>           left-click at screen coordinates (real input; app must be frontmost)
 //   wuia pclick <x> <y>          left-click by posting mouse messages to the window under the point
+//   wuia pdrag <x1> <y1> <x2> <y2>  left-drag between two screen points by posted messages
+//   wuia cursor                  print the pointer position
+//   wuia phover <x> <y>          move the pointer there by posted message (shows a tooltip; read it with dump)
 //   wuia type <text>             type Unicode text into the focused control
 //   wuia key <vk-hex>            press and release one virtual key (e.g. 0d = Enter)
 //   wuia pkey <hwnd-hex> <vk>    post a key press to a window (no foreground needed)
@@ -54,6 +58,25 @@ static void click(LONG x, LONG y) {
     in[0].type = in[1].type = INPUT_MOUSE;
     in[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN; in[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
     SendInput(2, in, sizeof(INPUT));
+}
+
+// Qt popups (submenus) track QCursor::pos(), not the message coordinates. winemac moves the real Mac
+// pointer for SetCursorPos, so WUIA_NO_CURSOR=1 skips it on a machine someone is using.
+static void move_cursor(POINT pt) {
+    if (!_wgetenv(L"WUIA_NO_CURSOR")) SetCursorPos(pt.x, pt.y);
+}
+
+// Posted click: works even when the app isn't frontmost.
+static int post_click(POINT pt) {
+    move_cursor(pt);
+    HWND h = WindowFromPoint(pt);
+    if (!h) return 4;
+    ScreenToClient(h, &pt);
+    LPARAM lp = MAKELPARAM(pt.x, pt.y);
+    PostMessageW(h, WM_MOUSEMOVE, 0, lp);
+    PostMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, lp); Sleep(50);
+    PostMessageW(h, WM_LBUTTONUP, 0, lp);
+    return 0;
 }
 
 // Search under each visible top-level window: Wine's UIA root doesn't list app windows.
@@ -166,17 +189,40 @@ int wmain(int argc, wchar_t **argv) {
         return 0;
     }
     if (!wcscmp(argv[1], L"click") && argc > 3) { click(_wtoi(argv[2]), _wtoi(argv[3])); return 0; }
-    if (!wcscmp(argv[1], L"pclick") && argc > 3) {   // posted click: works even when the app isn't frontmost
+    if (!wcscmp(argv[1], L"pclick") && argc > 3) return post_click({_wtoi(argv[2]), _wtoi(argv[3])});
+    if (!wcscmp(argv[1], L"cursor")) {   // where Wine thinks the pointer is
+        POINT pt; GetCursorPos(&pt); wprintf(L"%ld %ld\n", pt.x, pt.y); return 0;
+    }
+    if (!wcscmp(argv[1], L"pdrag") && argc > 5) {
+        POINT a = {_wtoi(argv[2]), _wtoi(argv[3])}, b = {_wtoi(argv[4]), _wtoi(argv[5])};
+        HWND h = WindowFromPoint(a);
+        if (!h) return 4;
+        for (int i = 0; i <= 10; i++) {   // the window under the start point keeps the whole drag, as with mouse capture
+            POINT s = {a.x + (b.x - a.x) * i / 10, a.y + (b.y - a.y) * i / 10}, c = s;
+            move_cursor(s);
+            ScreenToClient(h, &c);
+            PostMessageW(h, WM_MOUSEMOVE, i ? MK_LBUTTON : 0, MAKELPARAM(c.x, c.y));
+            if (!i) PostMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(c.x, c.y));
+            if (i == 10) PostMessageW(h, WM_LBUTTONUP, 0, MAKELPARAM(c.x, c.y));
+            Sleep(40);
+        }
+        return 0;
+    }
+    if (!wcscmp(argv[1], L"phover") && argc > 3) {
         POINT pt = {_wtoi(argv[2]), _wtoi(argv[3])};
-        SetCursorPos(pt.x, pt.y);   // Qt popups (submenus) track QCursor::pos(), not the message coordinates
+        move_cursor(pt);
         HWND h = WindowFromPoint(pt);
         if (!h) return 4;
         ScreenToClient(h, &pt);
-        LPARAM lp = MAKELPARAM(pt.x, pt.y);
-        PostMessageW(h, WM_MOUSEMOVE, 0, lp);
-        PostMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, lp); Sleep(50);
-        PostMessageW(h, WM_LBUTTONUP, 0, lp);
-        return 0;
+        return PostMessageW(h, WM_MOUSEMOVE, 0, MAKELPARAM(pt.x, pt.y)) ? 0 : 5;
+    }
+    if (!wcscmp(argv[1], L"pinvoke") && argc > 2) {
+        POINT offset = {};
+        IUIAutomationElement *e = find_by_name(argv[2], &offset);
+        if (!e) { fwprintf(stderr, L"not found: %ls\n", argv[2]); return 4; }
+        print_el(e, 0);
+        RECT r; e->get_CurrentBoundingRectangle(&r);
+        return post_click({(r.left + r.right) / 2 + offset.x, (r.top + r.bottom) / 2 + offset.y});
     }
     if (!wcscmp(argv[1], L"type") && argc > 2) {
         for (const wchar_t *p = argv[2]; *p; p++) {

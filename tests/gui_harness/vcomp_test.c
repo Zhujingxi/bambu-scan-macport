@@ -13,12 +13,28 @@ typedef void (__cdecl *for_init8_t)(unsigned, unsigned long long, unsigned long 
 typedef int (__cdecl *for_next8_t)(unsigned long long *, unsigned long long *);
 
 typedef void (__cdecl *fork_t)(int, int, void *, ...);
+typedef void (__cdecl *set_threads_t)(int);
 
 static for_init_t init32;
 static for_next_t next32;
 static for_init8_t init8;
 static for_next8_t next8;
 static int inner_ok;
+static fork_t fork_region;
+static set_threads_t set_threads;
+static LONG outer_calls, inner_calls;
+
+static void __cdecl nested_worker(void)
+{
+    InterlockedIncrement(&inner_calls);
+}
+
+static void __cdecl outer_worker(void)
+{
+    InterlockedIncrement(&outer_calls);
+    set_threads(2);
+    fork_region(1, 0, (void *)nested_worker);
+}
 
 enum { MT_N = 4096 };
 static LONG mt_hits[MT_N];
@@ -62,7 +78,9 @@ int main(void) {
     if (!m) { printf("vcomp140.dll not loadable\n"); return 2; }
     init32 = (for_init_t)(void *)GetProcAddress(m, "_vcomp_for_dynamic_init");
     next32 = (for_next_t)(void *)GetProcAddress(m, "_vcomp_for_dynamic_next");
-    fork_t fork = (fork_t)(void *)GetProcAddress(m, "_vcomp_fork");
+    fork_region = (fork_t)(void *)GetProcAddress(m, "_vcomp_fork");
+    set_threads = (set_threads_t)(void *)GetProcAddress(m, "omp_set_num_threads");
+    set_threads_t set_nested = (set_threads_t)(void *)GetProcAddress(m, "omp_set_nested");
     static const unsigned flags[] = {0x42, 0x62, 0x41, 0x61, 0x43, 0x63};
     int bad = 0;
     for (unsigned i = 0; i < sizeof flags / sizeof flags[0]; i++) {
@@ -100,7 +118,7 @@ int main(void) {
         bad |= !ok;
     }
     {
-        fork(1, 0, (void *)mt_dyn1_region);
+        fork_region(1, 0, (void *)mt_dyn1_region);
         unsigned exact = 0;
         for (unsigned i = 0; i < MT_N; i++) if (mt_hits[i] == 1) exact++;
         int ok = exact == MT_N;
@@ -122,11 +140,17 @@ int main(void) {
         unsigned long long b, e, n = 0;
         init8(0x42, 0, 99, 1, 10);
         next8(&b, &e); n += e - b + 1;
-        fork(0, 0, (void *)inner_region);
+        fork_region(0, 0, (void *)inner_region);
         bad |= !inner_ok;
         while (next8(&b, &e)) n += e - b + 1;
         printf("i8 nested outer: %llu/100 iterations%s\n", n, n == 100 ? "" : "  <-- WRONG");
         bad |= n != 100;
     }
+    set_threads(2);
+    set_nested(1);
+    fork_region(1, 0, (void *)outer_worker);
+    set_nested(0);
+    printf("nested worker calls: %ld across %ld outer workers\n", inner_calls, outer_calls);
+    bad |= outer_calls != 2 || inner_calls != outer_calls;
     return bad;
 }
