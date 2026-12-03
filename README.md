@@ -94,6 +94,7 @@ Run `--headless-smoke` first. Logs are in `~/Library/Application Support/BambuSc
 | Wi-Fi scan shows no networks or blank SSIDs | Enable **Location Services** for **Bambu Scan (macport)** in **System Settings → Privacy & Security → Location Services**. |
 | Internet drops while connected to the scanner | Expected: Wi-Fi is joined to the scanner's hotspot. Use wired Ethernet if you need both. |
 | Shader errors after a macOS update | Click **Clear Metal Shader Cache** in the menu bar and relaunch. |
+| The scanner needs a restart to connect again after closing Bambu Scan | Close Bambu Scan with the window's close button (X) or **Quit** in the launcher's menu bar menu. Don't use **Quit** from the Wine Dock icon or Wine's own app menu (Cmd+Option+Q, and likely also Cmd+Q in the Bambu Scan window): Wine's macOS driver answers it right after WM_QUERYENDSESSION/WM_ENDSESSION by ending the process at once, even while Bambu Scan is still logging out of the scanner. |
 | 3D view draws wrongly or crashes on the GPU | Start with CPU rendering: `open --env BAMBUSCAN_GL=llvmpipe "/Applications/Bambu Scan (macport).app"`. |
 
 ## Build from source

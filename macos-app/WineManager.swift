@@ -47,6 +47,8 @@ final class WineManager: @unchecked Sendable {
 
     private let paths = AppPaths.shared
     private let lock = NSLock()
+    /// Serializes `shutdownAll()` so overlapping calls (asynchronous quit shutdown, reset, `applicationWillTerminate`, `--headless-smoke`) never interleave.
+    private let shutdownLock = NSLock()
     private var engineProcess: Process?
     private var wineProcess: Process?
 
@@ -493,6 +495,8 @@ final class WineManager: @unchecked Sendable {
         proc.standardError = logHandle
 
         proc.terminationHandler = { [weak self] finished in
+            let reason = finished.terminationReason == .uncaughtSignal ? "uncaught signal" : "exit"
+            fputs("[BambuScanLauncher] Wine process ended: status \(finished.terminationStatus), reason \(reason)\n", stderr)
             try? logHandle.close()
             self?.lock.lock()
             if self?.wineProcess === finished {
@@ -599,8 +603,40 @@ final class WineManager: @unchecked Sendable {
         return report
     }
 
-    /// Cleanly terminates Wine (`wineserver -k`), `bambuscan-engine`, the in-process CoreWLAN server, and cleans up `Run/` socket files.
+    /// How long `Bambu Scan.exe` gets to exit on its own after a polite close request before it is killed.
+    /// Bambu Scan logs out of the scanner through the SDK on a normal exit ("Calling the SDK to deinit device" ...
+    /// "End SDK device deinit"), which was measured at 1.8-4.2 s; the margin covers a slow scanner or a busy machine.
+    static let gracefulExitTimeout: TimeInterval = 10.0
+
+    /// Asks `Bambu Scan.exe` to close like a user clicking the window's close button: `taskkill` without `/F` posts
+    /// WM_CLOSE to the process's top-level windows, so the app runs its normal exit path including the scanner deinit.
+    private func requestGracefulClose() {
+        guard let wineURL = paths.wineBinaryURL(),
+              FileManager.default.fileExists(atPath: paths.winePrefixDir.path) else { return }
+        let proc = Process()
+        proc.executableURL = wineURL
+        proc.arguments = ["taskkill", "/IM", "Bambu Scan.exe"]
+        proc.environment = buildWineEnvironment()
+        proc.currentDirectoryURL = paths.winePrefixDir
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            return
+        }
+        if !waitForExit(proc, timeout: 5.0) {
+            proc.terminate()
+        }
+    }
+
+    /// Shuts down Wine, `bambuscan-engine`, the in-process CoreWLAN server, and cleans up `Run/` socket files.
+    /// Bambu Scan is first asked to close politely and given `gracefulExitTimeout` seconds; only then it gets SIGTERM and
+    /// `wineserver -k`. Blocks for up to that long, so call it off the main thread. Safe to call repeatedly or concurrently.
     func shutdownAll() {
+        shutdownLock.lock()
+        defer { shutdownLock.unlock() }
+
         lock.lock()
         let activeWine = wineProcess
         let activeEngine = engineProcess
@@ -609,18 +645,28 @@ final class WineManager: @unchecked Sendable {
         lock.unlock()
 
         if let activeWine, activeWine.isRunning {
-            activeWine.terminate()
-            waitForExit(activeWine, timeout: 2.0)
+            requestGracefulClose()
+            if !waitForExit(activeWine, timeout: Self.gracefulExitTimeout) {
+                fputs("[BambuScanLauncher] Bambu Scan.exe did not exit within \(Int(Self.gracefulExitTimeout)) s, terminating\n", stderr)
+                activeWine.terminate()
+                waitForExit(activeWine, timeout: 2.0)
+            }
         }
 
         if let wineserverURL = paths.wineserverBinaryURL(),
            FileManager.default.fileExists(atPath: paths.winePrefixDir.path) {
-            _ = try? runAndCapture(
-                executable: wineserverURL,
-                arguments: ["-k"],
-                environment: buildWineEnvironment(),
-                workingDirectory: paths.winePrefixDir
-            )
+            // Not `runAndCapture`: it waits without a limit, which would leave a quit on "Quitting…" forever.
+            let killer = Process()
+            killer.executableURL = wineserverURL
+            killer.arguments = ["-k"]
+            killer.environment = buildWineEnvironment()
+            killer.currentDirectoryURL = paths.winePrefixDir
+            killer.standardOutput = FileHandle.nullDevice
+            killer.standardError = FileHandle.nullDevice
+            if (try? killer.run()) != nil, !waitForExit(killer, timeout: 5.0) {
+                fputs("[BambuScanLauncher] wineserver -k did not finish within 5 s, terminating it\n", stderr)
+                killer.terminate()
+            }
         }
 
         bs_wlan_server_stop()
@@ -643,6 +689,7 @@ final class WineManager: @unchecked Sendable {
     }
 
     /// Shuts down runtime processes and removes `~/Library/Application Support/BambuScan/` completely.
+    /// Shutdown can block for 20 s or more in the worst case (see `shutdownAll()`), so the GUI calls it off the main thread.
     func resetAppData() throws {
         shutdownAll()
         if FileManager.default.fileExists(atPath: paths.baseDir.path) {

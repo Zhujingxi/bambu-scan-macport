@@ -11,6 +11,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isResettingAndQuitting = false
     private var pendingCallbackURLs: [URL] = []
     private var wineLaunched = false
+    private var isShuttingDown = false
+    private var shutdownFinished = false
+    private var resetFinished = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Ensure Launch Services knows this bundle handles bambu-scan:// even when run outside /Applications.
@@ -66,8 +69,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Reset shuts down and deletes in the background. A quit request that arrives meanwhile (Cmd+Q, the Wine exit
+        // handler) must neither skip the deletion nor start a second shutdown; the reset itself terminates when done.
+        if isResettingAndQuitting {
+            return resetFinished ? .terminateNow : .terminateCancel
+        }
+        // A finished shutdown must not run twice.
+        if shutdownFinished {
+            return .terminateNow
+        }
+        if isShuttingDown {
+            return .terminateLater
+        }
+        // Shutting down waits for Bambu Scan to log out of the scanner (up to several seconds), so keep the main thread free.
+        isShuttingDown = true
+        statusItem?.length = NSStatusItem.variableLength
+        statusItem?.button?.title = "Quitting…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            WineManager.shared.shutdownAll()
+            // Not `DispatchQueue.main.async`: if `terminate:` was called from inside a GCD main-queue block, the nested
+            // run loop it spins while waiting for this reply never drains the main queue (a block is already running),
+            // so the reply would never be delivered. A run-loop block is serviced by that nested loop too.
+            Self.performOnMainRunLoop {
+                self.shutdownFinished = true
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+        }
+        return .terminateLater
+    }
+
+    /// Runs `block` on the main thread as a run-loop callout, not as a GCD main-queue block. Unlike
+    /// `DispatchQueue.main.async` it also runs while an outer main-queue block is blocked in a nested run loop
+    /// (`terminate:` with `.terminateLater` waits in NSModalPanelRunLoopMode), so list that mode explicitly.
+    private nonisolated static func performOnMainRunLoop(_ block: @escaping @MainActor () -> Void) {
+        RunLoop.main.perform(inModes: [.common, .modalPanel]) {
+            MainActor.assumeIsolated(block)
+        }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+
+    /// `NSApp.terminate(nil)` for callers that run inside a GCD main-queue block (Wine exit handler, error dialogs).
+    /// `terminate:` can wait for `applicationShouldTerminate`'s `.terminateLater` reply in a nested run loop; started
+    /// from within a main-queue block that nested loop would starve the main queue. Hop out of the block first.
+    private func terminateFromRunLoop() {
+        Self.performOnMainRunLoop { NSApp.terminate(nil) }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
-        if !isResettingAndQuitting {
+        // Normally a no-op: `applicationShouldTerminate` has already shut down. Safety net if termination skipped it.
+        if !isResettingAndQuitting && !shutdownFinished {
             WineManager.shared.shutdownAll()
         }
     }
@@ -82,7 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alert.informativeText = "Bambu Scan requires an Apple Silicon Mac (arm64) with Metal 3 support. Detected architecture: \(report.architectureName), GPU: \(report.metalDeviceName ?? "none")."
             alert.addButton(withTitle: "Quit")
             alert.runModal()
-            NSApp.terminate(nil)
+            terminateFromRunLoop()
             return
         }
 
@@ -133,6 +184,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 try WineManager.shared.launchBambuScan(initialURL: initialURL) { exitCode in
                     DispatchQueue.main.async {
                         self.wineLaunched = false
+                        // A quit or reset is already underway (Bambu Scan was closed by the launcher): no alert, no second terminate.
+                        if self.isShuttingDown || self.isResettingAndQuitting { return }
                         if exitCode != 0 && exitCode != 15 {
                             NSApp.activate(ignoringOtherApps: true)
                             let alert = NSAlert()
@@ -145,7 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                 NSWorkspace.shared.open(AppPaths.shared.logsDir)
                             }
                         }
-                        NSApp.terminate(nil)
+                        self.terminateFromRunLoop()
                     }
                 }
                 DispatchQueue.main.async {
@@ -174,7 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         try? AppPaths.shared.ensureBaseDirectories()
                         NSWorkspace.shared.open(AppPaths.shared.logsDir)
                     }
-                    NSApp.terminate(nil)
+                    self.terminateFromRunLoop()
                 }
             }
         }
@@ -292,17 +345,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
         isResettingAndQuitting = true
-        do {
-            try WineManager.shared.resetAppData()
-        } catch {
-            let errAlert = NSAlert(error: error)
-            errAlert.runModal()
+        statusItem?.length = NSStatusItem.variableLength
+        statusItem?.button?.title = "Quitting…"
+        // Same order as before (shut down, delete the data, quit), but off the main thread: the shutdown waits for Bambu Scan
+        // to log out of the scanner, which would otherwise freeze the menu bar for many seconds.
+        DispatchQueue.global(qos: .userInitiated).async {
+            var resetError: Error?
+            do {
+                try WineManager.shared.resetAppData()
+            } catch {
+                resetError = error
+            }
+            // Run-loop block rather than `DispatchQueue.main.async`, see `applicationShouldTerminate`.
+            Self.performOnMainRunLoop {
+                if let resetError {
+                    NSAlert(error: resetError).runModal()
+                }
+                self.resetFinished = true
+                NSApp.terminate(nil)
+            }
         }
-        NSApp.terminate(nil)
     }
 
     @objc private func quitBambuScan() {
-        WineManager.shared.shutdownAll()
         NSApp.terminate(nil)
     }
 }
