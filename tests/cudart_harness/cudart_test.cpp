@@ -758,7 +758,14 @@ static int run_lock_stress(int argc, char **argv) {
     CHECK(cudaStreamDestroy(c.s1));
     CHECK(cudaStreamDestroy(c.s2));
     __cudaUnregisterFatBinary(h);
-    if (!ok) { printf("LOCKSTRESS FAIL: max latency over limit (expect-max-ms=%.1f, expect-max-spins=%.2f)\n", expect_max_ms, expect_max_spins); return 1; }
+    if (!ok) {
+        printf("LOCKSTRESS FAIL: max latency over limit (");
+        if (expect_max_ms > 0) printf("expect-max-ms=%.1f", expect_max_ms);
+        if (expect_max_ms > 0 && expect_max_spins > 0) printf(", ");
+        if (expect_max_spins > 0) printf("expect-max-spins=%.2f", expect_max_spins);
+        printf(")\n");
+        return 1;
+    }
     printf("LOCKSTRESS DONE\n");
     return 0;
 }
