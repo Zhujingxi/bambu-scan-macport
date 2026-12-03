@@ -12,6 +12,8 @@ The wrapper's source and distribution contain the macOS launcher and compatibili
 
 Tested with Bambu Scan `01.00.00.50` on Apple Silicon running macOS 26.6.2.
 
+Also tested with Bambu Scan `01.00.00.50` on macOS 27.0.1 (Apple M5 Pro, 64 GB): line scanning at 60 fps over Wi-Fi. The first launch with an empty cache took about 9 minutes for shader prewarm; later launches took under a minute thanks to the Metal cache.
+
 | Feature | Status |
 | --- | --- |
 | App UI and 3D viewport (OpenGL 4.6 via Mesa zink on the GPU on macOS 26+, llvmpipe on the CPU before that) | ✅ |
@@ -44,6 +46,18 @@ Tested with Bambu Scan `01.00.00.50` on Apple Silicon running macOS 26.6.2.
 Exports saved to `D:\` appear in `~/Library/Application Support/BambuScan/SharedExports/`. Files explicitly saved to `E:\` appear in `~/Library/Application Support/BambuScan/UserFiles/Documents/`. To find projects created from **My project**, also check `~/Library/Application Support/BambuScan/WinePrefix/drive_c/users/<username>/Documents/BambuScan/Projects/`. Each project has a `project.bspr` and companion scan data. Back up its entire directory.
 
 **Export to Bambu Studio** opens the exported OBJ files in the installed macOS Bambu Studio. Restart Bambu Scan after installing Studio so the launcher can detect it.
+
+### Open project files
+
+Wine only sees `C:`, `D:` (the `SharedExports` folder, also reachable via **Open Shared Exports Folder** in the menu bar), `E:` and an empty `Z:`. To open a project (`.bsprz`) or other file, copy it into `SharedExports` and pick it from `D:\`.
+
+Optionally, expose one more folder as a drive letter, for example `H:`. This shares only that folder, survives restarts (the launcher only manages `c`, `d`, `e` and `z`), and makes Finder drag and drop from that folder work:
+
+```bash
+ln -s ~/Downloads "$HOME/Library/Application Support/BambuScan/WinePrefix/dosdevices/h:"
+```
+
+Undo it with `rm "$HOME/Library/Application Support/BambuScan/WinePrefix/dosdevices/h:"`. Never link your whole home folder: the Wine prefix is isolated on purpose, and Windows software would get access to all of your files.
 
 ## Usage
 
@@ -93,6 +107,10 @@ Run `--headless-smoke` first. Logs are in `~/Library/Application Support/BambuSc
 | Scanner is not detected over USB | Only one process can claim the S1 USB device at a time: quit other USB tools first, then check with `tests/usb_harness` (see [docs/HARDWARE_TEST_CHECKLIST.md](docs/HARDWARE_TEST_CHECKLIST.md)). |
 | Wi-Fi scan shows no networks or blank SSIDs | Enable **Location Services** for **Bambu Scan (macport)** in **System Settings → Privacy & Security → Location Services**. |
 | Internet drops while connected to the scanner | Expected: Wi-Fi is joined to the scanner's hotspot. Use wired Ethernet if you need both. |
+| Wi-Fi connection drops every few minutes for about 25-35 s (**Device offline**, then reconnect) | Set **AirDrop** to **No One** and turn off **Handoff** (System Settings → General). AWDL/Continuity channel switching stalls the scanner link. In one test, this took 3 drops in 19 minutes down to 0. |
+| Scanner hotspot is not found automatically | Allow **Location Services** (see above) and **Local Network** for **Bambu Scan (macport)**. Without Location access, CoreWLAN returns no SSIDs. |
+| Scanner won't connect after it was restarted | A stale session can block the connection. Power the scanner off and on again. |
+| Scrolling or zooming in the viewport jumps wildly with a smooth-scroll tool (for example Mos) | These tools send oversized wheel deltas to Wine. Disable smooth scrolling for **Bambu Scan (macport)** in the tool's per-app exceptions. |
 | Shader errors after a macOS update | Click **Clear Metal Shader Cache** in the menu bar and relaunch. |
 | 3D view draws wrongly or crashes on the GPU | Start with CPU rendering: `open --env BAMBUSCAN_GL=llvmpipe "/Applications/Bambu Scan (macport).app"`. |
 
