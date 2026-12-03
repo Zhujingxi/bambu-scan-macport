@@ -12,9 +12,10 @@ FBOPROBE := $(OUT_DIR)/fboprobe.exe
 VKFMTPROBE := $(OUT_DIR)/vkfmtprobe.exe
 DXGIPROBE := $(OUT_DIR)/dxgiprobe.exe
 DIRRENAME := $(OUT_DIR)/dirrename.exe
+DISKSPACE := $(OUT_DIR)/diskspace.exe
 GSTEST := $(OUT_DIR)/gstest.exe
 
-EXES := $(GLPROBE) $(VCOMP_TEST) $(WSHOT) $(WUIA) $(THREADTOP) $(GLBENCH) $(FBOPROBE) $(VKFMTPROBE) $(DXGIPROBE) $(GSTEST) $(DIRRENAME)
+EXES := $(GLPROBE) $(VCOMP_TEST) $(WSHOT) $(WUIA) $(THREADTOP) $(GLBENCH) $(FBOPROBE) $(VKFMTPROBE) $(DXGIPROBE) $(GSTEST) $(DIRRENAME) $(DISKSPACE)
 
 all: $(EXES)
 
@@ -22,6 +23,9 @@ $(OUT_DIR):
 	mkdir -p $(OUT_DIR)
 
 $(DIRRENAME): dirrename.c | $(OUT_DIR)
+	$(MINGW_CC) -O2 -Wall $< -o $@
+
+$(DISKSPACE): diskspace.c | $(OUT_DIR)
 	$(MINGW_CC) -O2 -Wall $< -o $@
 
 $(GLPROBE): glprobe.c | $(OUT_DIR)

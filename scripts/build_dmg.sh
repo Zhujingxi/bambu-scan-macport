@@ -51,6 +51,7 @@ if [[ -d "$WINE_SRC" ]]; then
   WINE_DEST="$APP_DIR/Contents/Resources/wine"
   ditto "$WINE_SRC" "$WINE_DEST"
   python3 "$ROOT/tools/fix_wine_directory_sharing.py" "$WINE_DEST/lib/wine/x86_64-windows/kernelbase.dll"
+  python3 "$ROOT/tools/fix_wine_diskspace_file_path.py" "$WINE_DEST/lib/wine/x86_64-windows/kernelbase.dll"
   cp -f "$ROOT/packaging/WINE_NOTICE.txt" "$WINE_DEST/"
 
   # Remove optional Wine installers and any graphics overrides in the source runtime.

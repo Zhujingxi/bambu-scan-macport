@@ -137,6 +137,8 @@ Bambu Scan doesn't work on macOS under plain Wine. This repo fixes each problem:
 
 The packaged Wine runtime applies [`tools/fix_wine_directory_sharing.py`](tools/fix_wine_directory_sharing.py) to `kernelbase.dll` to fix an issue that could leave an imported `.bssub` subproject empty. If you encountered this with an earlier build, reopen your original `.bssub` in the updated build and check the point or triangle count. Custom Wine builds can check directory rename support with [`tests/gui_harness/dirrename.c`](tests/gui_harness/dirrename.c).
 
+[`tools/fix_wine_diskspace_file_path.py`](tools/fix_wine_diskspace_file_path.py) additionally patches `open_device_root` in `kernelbase.dll` so `GetDiskFreeSpaceExW` works on a file path. The MSVC `std::filesystem::space` otherwise falls back to a `\\?\GLOBALROOT\Device\HarddiskVolumeN\` path that Wine cannot resolve ([WineHQ bug 60620](https://bugs.winehq.org/show_bug.cgi?id=60620)), which broke the free disk space check. Because `GetDriveTypeW`, `GetDiskFreeSpaceW` and `GetDiskSpaceInformationW` share that code path, they now also accept file paths, as on Windows. This is harmless: they only read volume information, and directory and drive-root paths behave as before. Custom Wine builds can check this with [`tests/gui_harness/diskspace.c`](tests/gui_harness/diskspace.c).
+
 See the [offline functional test results](docs/OFFLINE_TEST_RESULTS.md) and the [hardware test checklist](docs/HARDWARE_TEST_CHECKLIST.md).
 
 ## License

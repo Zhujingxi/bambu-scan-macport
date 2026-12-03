@@ -155,7 +155,7 @@ Build the Win64 diagnostic utilities into `build/tests/`:
 make -C tests/gui_harness
 ```
 
-This builds `glprobe.exe`, `vcomp_test.exe`, `wshot.exe`, `wuia.exe`, `threadtop.exe`, `glbench.exe`, `fboprobe.exe`, `vkfmtprobe.exe`, `dxgiprobe.exe`, `gstest.exe`, and `dirrename.exe`. Because the confined `WinePrefix` maps `Z:\` to empty `RestrictedRoot/`, copy helper `.exe`s inside `C:\` (for example `C:\BambuScan\` so `glprobe.exe` sits beside Mesa `opengl32.dll`/`libgallium_wgl.dll`, or `C:\windows\temp\`) and invoke them via Windows paths, then remove them and run `wineserver -k` afterward:
+This builds `glprobe.exe`, `vcomp_test.exe`, `wshot.exe`, `wuia.exe`, `threadtop.exe`, `glbench.exe`, `fboprobe.exe`, `vkfmtprobe.exe`, `dxgiprobe.exe`, `gstest.exe`, `dirrename.exe`, and `diskspace.exe`. Because the confined `WinePrefix` maps `Z:\` to empty `RestrictedRoot/`, copy helper `.exe`s inside `C:\` (for example `C:\BambuScan\` so `glprobe.exe` sits beside Mesa `opengl32.dll`/`libgallium_wgl.dll`, or `C:\windows\temp\`) and invoke them via Windows paths, then remove them and run `wineserver -k` afterward:
 
 ```bash
 APP_BIN="./dist/Bambu Scan (macport).app/Contents/Resources/wine/bin"
@@ -174,6 +174,8 @@ export WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree=d;mshtml=d;vcomp140=n,b;o
 rm -f "$C_APP/glprobe.exe" "$C_APP/vcomp_test.exe"
 "$APP_BIN/wineserver" -k
 ```
+
+`diskspace.exe` checks `GetDiskFreeSpaceExW` on a file path, as the MSVC `std::filesystem::space` calls it; run it the same way from `C:\windows\temp\`. Expected output ends with `RESULT PASS (T1-T5)`. T6 is informational and is expected to print `FAIL` (Wine cannot resolve `\\?\GLOBALROOT` paths, WineHQ bug 60620); it does not affect the result.
 
 For headless GUI inspection and driving Qt windows while `Bambu Scan.exe` is running:
 - **`wshot.exe`**: Capture Wine window or full virtual desktop to BMP:
