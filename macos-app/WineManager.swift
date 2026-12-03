@@ -107,6 +107,10 @@ final class WineManager: @unchecked Sendable {
             || !FileManager.default.fileExists(atPath: systemReg.path)
             || !FileManager.default.fileExists(atPath: userReg.path)
 
+        let scaling = DisplayScaling.current(firstStart: needsBoot)
+        let scalingValues = scaling.registry.map { "RetinaMode=\($0.retinaMode), LogPixels=\($0.logPixels)" } ?? "RetinaMode and LogPixels left as they are"
+        fputs("[BambuScanLauncher] Display scaling: \(scalingValues) (\(scaling.reason))\n", stderr)
+
         let initLogURL = paths.logsDir.appendingPathComponent("wine-init.log")
         if needsBoot {
             let bootEnv = buildWineEnvironment(dllOverrides: "winemenubuilder.exe=d;mscoree=d;mshtml=d")
@@ -126,20 +130,21 @@ final class WineManager: @unchecked Sendable {
             }
             // wineusb.sys must be in place before applyRegistryOverrides starts its service
             try syncBundledBuiltinDLLs()
-            try applyRegistryOverrides(wineURL: wineURL)
+            try applyRegistryOverrides(wineURL: wineURL, scaling: scaling)
             try Data("initialized\n".utf8).write(to: initMarker, options: .atomic)
         } else {
             try syncBundledBuiltinDLLs()
             // Ensure registry overrides remain intact if user.reg / system.reg lack our entries
             let systemText = (try? String(contentsOf: systemReg, encoding: .utf8)) ?? ""
             if let regText = try? String(contentsOf: userReg, encoding: .utf8),
-               (!regText.contains("\"cudart64_12\"=\"builtin\"")
+               (scaling.registry.map { !Self.registryValue(in: regText, section: "Software\\\\Wine\\\\Mac Driver", name: "RetinaMode", equals: "\"\($0.retinaMode)\"")
+                    || !Self.registryValue(in: regText, section: "Control Panel\\\\Desktop", name: "LogPixels", equals: $0.logPixelsRegValue) } ?? false
+                || !regText.contains("\"cudart64_12\"=\"builtin\"")
                 || !regText.contains("\"gpu_info\"=\"builtin\"")
                 || !regText.contains("\"nvml\"=\"builtin\"")
                 || !regText.contains("\"Personal\"=\"E:\\\\\"")
-                || !regText.contains("\"RetinaMode\"=\"y\"")
                 || !systemText.contains("[System\\\\ControlSet001\\\\Services\\\\wineusb]")) {
-                try applyRegistryOverrides(wineURL: wineURL)
+                try applyRegistryOverrides(wineURL: wineURL, scaling: scaling)
             }
         }
 
@@ -211,7 +216,30 @@ final class WineManager: @unchecked Sendable {
         paths.keepRestrictedRootEmpty()
     }
 
-    private func applyRegistryOverrides(wineURL: URL) throws {
+    /// True if `section` of a Wine `.reg` text holds `name=<expected>`.
+    private static func registryValue(in text: String, section: String, name: String, equals expected: String) -> Bool {
+        var inSection = false
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.hasPrefix("[") {
+                inSection = line.hasPrefix("[\(section)]")
+            } else if inSection, line.hasPrefix("\"\(name)\"=") {
+                return line.dropFirst(name.count + 3) == expected
+            }
+        }
+        return false
+    }
+
+    private func applyRegistryOverrides(wineURL: URL, scaling: DisplayScaling) throws {
+        fputs("[BambuScanLauncher] Applying registry overrides\n", stderr)
+        // Unknown display scale: write no RetinaMode/LogPixels, so an earlier value stays.
+        let displaySection = scaling.registry.map { """
+        [HKEY_CURRENT_USER\\Software\\Wine\\Mac Driver]
+        "RetinaMode"="\($0.retinaMode)"
+
+        [HKEY_CURRENT_USER\\Control Panel\\Desktop]
+        "LogPixels"=\($0.logPixelsRegValue)
+
+        """ } ?? ""
         let regContent = """
         Windows Registry Editor Version 5.00
 
@@ -225,13 +253,7 @@ final class WineManager: @unchecked Sendable {
         "gpu_info"="builtin"
         "vcruntime140_threads"="builtin"
 
-        [HKEY_CURRENT_USER\\Software\\Wine\\Mac Driver]
-        "RetinaMode"="y"
-
-        [HKEY_CURRENT_USER\\Control Panel\\Desktop]
-        "LogPixels"=dword:000000c0
-
-        [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders]
+        \(displaySection)[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders]
         "Personal"="E:\\\\"
 
         [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders]

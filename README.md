@@ -95,6 +95,7 @@ Run `--headless-smoke` first. Logs are in `~/Library/Application Support/BambuSc
 | Internet drops while connected to the scanner | Expected: Wi-Fi is joined to the scanner's hotspot. Use wired Ethernet if you need both. |
 | Shader errors after a macOS update | Click **Clear Metal Shader Cache** in the menu bar and relaunch. |
 | 3D view draws wrongly or crashes on the GPU | Start with CPU rendering: `open --env BAMBUSCAN_GL=llvmpipe "/Applications/Bambu Scan (macport).app"`. |
+| UI looks blurry on a non-Retina monitor | Bambu Scan picks Retina rendering (`RetinaMode`, `LogPixels`) from the scale of the main display (the one with the menu bar) at startup; older builds always rendered at twice the resolution and scaled down. If detection picks the wrong mode, force it: `open --env BAMBUSCAN_RETINA=off "/Applications/Bambu Scan (macport).app"` (`on` forces Retina, `auto` is the default). GUI apps do not inherit shell variables, so use `open --env`. Detection runs only at startup: restart the app after you change the main display. |
 
 ## Build from source
 
