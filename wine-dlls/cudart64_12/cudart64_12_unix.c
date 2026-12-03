@@ -151,6 +151,22 @@ static int cuda_trace_on(void) {
     return on;
 }
 #define CUDA_TRACE(...) do { if (cuda_trace_on()) fprintf(stderr, "[cudart] " __VA_ARGS__); } while (0)
+/* g_lock is held across long syncs (DEVICE_SYNC / STREAM_SYNC under the lock). macOS pthread mutexes default to
+ * FIRSTFIT, where the unlocking thread can re-take the lock before a woken waiter runs, so a sync thread that loops
+ * (sync, short op, sync) starves every other thread for many cycles. FAIRSHARE hands the lock to waiting threads in
+ * turn instead of letting the releasing thread re-take it. The SDK has no FAIRSHARE static initializer, so
+ * re-initialise g_lock once when the library is loaded, before any op can run; PTHREAD_MUTEX_INITIALIZER stays as
+ * the fallback and failures are reported with BAMBUSCAN_CUDA_TRACE=1. g_ipc.lock is not changed: every
+ * bs_ipc_call() here runs under g_lock, so it is never contended. */
+__attribute__((constructor)) static void glock_init_fair(void) {
+    pthread_mutexattr_t attr;
+    int rc = pthread_mutexattr_init(&attr);
+    if (rc != 0) { CUDA_TRACE("g_lock: mutexattr_init failed (%d), keeping default policy\n", rc); return; }
+    rc = pthread_mutexattr_setpolicy_np(&attr, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
+    if (rc == 0) rc = pthread_mutex_init(&g_lock, &attr);
+    if (rc != 0) CUDA_TRACE("g_lock: fairshare policy not applied (%d), keeping default policy\n", rc);
+    pthread_mutexattr_destroy(&attr);
+}
 
 static inline uint64_t align_up_u64(uint64_t v, uint64_t a) {
     if (a <= 1) return v;

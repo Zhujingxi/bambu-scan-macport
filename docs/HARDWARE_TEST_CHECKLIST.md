@@ -193,6 +193,11 @@ Additional standalone test harnesses and utilities:
 ./tests/cudart_harness/run_wine_test.sh
 ./tests/cudart_harness/run_wine_test.sh --precompiled
 
+# cudart global-lock stress (reports max latency of other threads while one thread spins in a sync); the flag must be
+# the first argument, cannot be combined with --precompiled and needs BAMBUSCAN_REQUIRE_PRECOMPILED unset.
+# --expect-max-spins=2.5 fails if a latency exceeds 2.5x one spin (fixed lock ~1-2x, unfair lock up to 3-10x)
+./tests/cudart_harness/run_wine_test.sh --lock-stress --expect-max-spins=2.5
+
 # Launcher CLI, socket handshake, Studio handoff, and reset regression tests
 python3 tests/launcher_test.py "./dist/Bambu Scan (macport).app/Contents/MacOS/BambuScanLauncher"
 
