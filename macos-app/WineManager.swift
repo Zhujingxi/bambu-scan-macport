@@ -207,6 +207,16 @@ final class WineManager: @unchecked Sendable {
                 }
                 try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
             }
+            // Bambu Scan's DefaultProjectSaveDir; the SDK's SetCachePath fails ("unknown error") if it is missing.
+            // Best effort: a failure here (e.g. Documents/BambuScan is a dangling symlink) must not abort the app start.
+            if user != "Public" {
+                let projectsDir = userRoot.appendingPathComponent("Documents/BambuScan/Projects", isDirectory: true)
+                do {
+                    try fm.createDirectory(at: projectsDir, withIntermediateDirectories: true)
+                } catch {
+                    fputs("[BambuScanLauncher] Could not create \(projectsDir.path): \(error.localizedDescription)\n", stderr)
+                }
+            }
         }
         paths.keepRestrictedRootEmpty()
     }
