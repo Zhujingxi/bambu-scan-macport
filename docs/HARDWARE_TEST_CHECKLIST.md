@@ -88,6 +88,7 @@ macOS redacts Wi-Fi SSIDs and scan network names in CoreWLAN unless Location Ser
 - **In-process CoreWLAN IPC (`Run/wlan.sock`)**:
   - `BambuScanLauncher` hosts the CoreWLAN IPC server in-process at `~/Library/Application Support/BambuScan/Run/wlan.sock` and exports `BAMBUSCAN_WLAN_SOCK` to Wine (`wine-dlls/wlanapi/unixlib.c` prefers `BAMBUSCAN_WLAN_SOCK` and falls back to `BAMBUSCAN_ENGINE_SOCK` / `Run/engine.sock`).
   - Because `CWWiFiClient` executes inside `BambuScanLauncher` itself, macOS attributes all CoreWLAN queries directly to `Bambu Scan (macport).app` (`io.github.bambus1.macport`), which carries `NSLocationUsageDescription`, `NSLocationWhenInUseUsageDescription`, `NSLocationAlwaysAndWhenInUseUsageDescription`, and `NSLocalNetworkUsageDescription` in `packaging/Info.plist`.
+  - Under Hardened Runtime the entitlement `com.apple.security.personal-information.location` (in `packaging/BambuScan.entitlements`) is also required; without it locationd shows no dialog ("doesn't have the entitlement, not sending #AuthPrompt").
 
 ### Granting & Resetting TCC State
 
