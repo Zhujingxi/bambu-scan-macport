@@ -3,12 +3,12 @@
 #include <sys/sysctl.h>
 
 static int pressure = 1;
+static int reconnect_on_release;
 static unsigned syncs, batches, releases, queries, attrs;
 static uint32_t reply;
 
 static int simulate(BsIpcClient *client, uint32_t cmd, const void *req, uint32_t n,
                     uint32_t *status, void **resp, uint32_t *len, int *fd) {
-    (void)client;
     CHECK(!fd);
     if (status) *status = reply;
     switch (cmd) {
@@ -24,6 +24,7 @@ static int simulate(BsIpcClient *client, uint32_t cmd, const void *req, uint32_t
             break;
         }
         case BS_CMD_SHM_FREE:
+            if (reconnect_on_release) ++client->generation;
             ++releases;
             break;
         case BS_CMD_EVENT_CREATE:
@@ -57,19 +58,25 @@ static int simulate(BsIpcClient *client, uint32_t cmd, const void *req, uint32_t
 #define bs_ipc_call simulate
 #include "cudart64_12_unix.c"
 
-static void check_memory(void) {
-    size_t size = 4 * 1024 * 1024;
+static uint8_t *install_mapping(size_t size, uint64_t gpu) {
     uint8_t *cpu = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     CHECK(cpu != MAP_FAILED);
-    uint64_t gpu = 0x100000000ull;
-    g_slabs = calloc(1, sizeof(*g_slabs));
-    g_slab_count = g_slab_cap = 1;
     g_slabs[0] = (SlabInfo){.generation = g_ipc.generation, .cpu_base = cpu,
                             .gpu_va = gpu, .dedicated = 1, .size_bytes = size};
-    g_allocs = calloc(1, sizeof(*g_allocs));
-    g_alloc_count = g_alloc_cap = 1;
     g_allocs[0] = (AllocRec){.cpu_ptr = (uintptr_t)cpu, .gpu_va = gpu,
                              .size_bytes = size, .requested_bytes = size - 1};
+    g_alloc_count = 1;
+    return cpu;
+}
+
+static void check_memory(void) {
+    size_t size = 4 * 1024 * 1024;
+    uint64_t gpu = 0x100000000ull;
+    g_slabs = calloc(2, sizeof(*g_slabs));
+    g_slab_count = g_slab_cap = 2;
+    g_allocs = calloc(1, sizeof(*g_allocs));
+    g_alloc_cap = 1;
+    uint8_t *cpu = install_mapping(size, gpu);
     CudartMemsetArgs fill = {.dst = gpu + 1, .count_bytes = 4096, .value = 0x123};
     reply = BS_ERR_INVALID_ARGUMENT;
     unix_memset(&fill);
@@ -104,6 +111,34 @@ static void check_memory(void) {
     reply = BS_OK;
     unix_mem_info(&info);
     CHECK(!info.cuda_err && releases == 2 && !g_slabs[0].cpu_base && g_cached_slab == SIZE_MAX);
+
+    // Pressure forces immediate release even when the mapping fits the cache.
+    install_mapping(size, gpu);
+    pressure = 2;
+    CHECK(!free_mem_locked(gpu) && releases == 3 && g_cached_slab == SIZE_MAX);
+    pressure = 1;
+
+    // A stale free must leave the new connection's cached slab alone.
+    ++g_ipc.generation;
+    install_mapping(size, gpu);
+    g_slabs[1] = g_slabs[0];
+    g_cached_slab = 1;
+    install_mapping(size, gpu + size);
+    --g_slabs[0].generation;
+    CHECK(!free_mem_locked(gpu + size) && releases == 3 && g_cached_slab == 1);
+    CHECK(!g_alloc_count && !g_slabs[0].cpu_base && g_slabs[1].cpu_base);
+
+    // The release of the cached mapping can itself reconnect.
+    install_mapping(size, gpu + size);
+    reconnect_on_release = 1;
+    CHECK(!free_mem_locked(gpu + size) && releases == 4 && g_cached_slab == SIZE_MAX);
+    CHECK(!g_alloc_count && !g_slabs[0].cpu_base && !g_slabs[1].cpu_base);
+    reconnect_on_release = 0;
+
+    install_mapping(size, gpu);
+    g_slabs[0].dedicated = 0;
+    ++g_ipc.generation;
+    CHECK(!free_mem_locked(gpu) && releases == 4 && !g_slabs[0].cpu_base);
 }
 
 static void check_queries(void) {
@@ -133,6 +168,11 @@ static void check_queries(void) {
     CudartRegisterFuncArgs reg = {.host_fun = 9, .device_name_ptr = (uintptr_t)"foo"};
     unix_register_func(&reg);
     CudartFuncAttrsArgs a = {.func = 9};
+    reply = BS_ERR_NOT_FOUND;
+    unix_func_get_attrs(&a);
+    CHECK(a.cuda_err == BS_CUDA_ERROR_INVALID_DEVICE_FUNCTION && attrs == 1);
+    reply = BS_OK;
+    attrs = 0;
     unix_func_get_attrs(&a);
     a.num_regs = 0;
     unix_func_get_attrs(&a);

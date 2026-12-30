@@ -55,7 +55,7 @@ def render(session, windows, launched, done):
     _render(session, windows, launched, done, preview=False, allow_partial=True)
 
 
-def _render(session, windows, launched, done, *, preview, allow_partial):
+def _read_timelines(session, windows, launched, done, allow_partial):
     paths = []
     incomplete = False
     for path in sorted((session / "samples").glob("bridge-*.s1trace")):
@@ -69,7 +69,7 @@ def _render(session, windows, launched, done, *, preview, allow_partial):
         if size >= RECORD.size:
             paths.append(path)
     if not paths:
-        return
+        return [], incomplete
     timelines = []
     for w in windows:
         key = w.start_ns, w.end_ns
@@ -80,16 +80,25 @@ def _render(session, windows, launched, done, *, preview, allow_partial):
         if not allow_partial and (not w.complete or incomplete):
             continue
         timelines.append(Timeline(w))
-    try:
-        ingest_timelines(timelines, paths)
-    except FileNotFoundError:
+    ingest_timelines(timelines, paths)
+    return timelines, incomplete
+
+
+def _render(session, windows, launched, done, *, preview, allow_partial):
+    # A trace may rotate or shrink mid-read. Retry once with fresh paths and
+    # counters so records from a discarded snapshot cannot be counted twice.
+    windows = tuple(windows)
+    for _ in range(2):
+        try:
+            timelines, incomplete = _read_timelines(session, windows, launched, done, allow_partial)
+            break
+        except FileNotFoundError:
+            continue
+        except ValueError as error:
+            if str(error) not in ("Empty trace", "Trace changed during read"):
+                raise
+    else:
         return
-    except ValueError as error:
-        # A concurrent truncation can invalidate a size-bounded read.
-        # Keep format, privacy and clock errors fatal.
-        if str(error) in ("Empty trace", "Trace changed during read"):
-            return
-        raise
     for data in timelines:
         w = data.window
         key = w.start_ns, w.end_ns

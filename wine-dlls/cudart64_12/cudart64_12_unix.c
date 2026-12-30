@@ -751,6 +751,10 @@ static int unix_shutdown(void *args) {
     return 0;
 }
 
+static int slab_is_completely_free(const SlabInfo *s) {
+    return s->cpu_base && s->free_count == 1 && s->frees[0].off == 0 && s->frees[0].len == s->size_bytes;
+}
+
 static int alloc_mem_locked(uint64_t size, uint64_t *out_cpu, uint64_t *out_gpu) {
     int err = ensure_engine_ready_locked();
     if (err != BS_CUDA_SUCCESS) {
@@ -781,6 +785,10 @@ static int alloc_mem_locked(uint64_t size, uint64_t *out_cpu, uint64_t *out_gpu)
         for (size_t i = 0; i < g_slab_count; ++i) {
             SlabInfo *s = &g_slabs[i];
             if (s->dedicated) continue;
+            if (s->generation != g_ipc.generation || g_ipc.fd < 0) {
+                if (slab_is_completely_free(s)) unmap_slab(s);
+                continue;
+            }
             for (size_t j = 0; j < s->free_count; ++j) {
                 if (s->frees[j].len >= sz) {
                     found_slab = i;
@@ -825,24 +833,24 @@ static int alloc_mem_locked(uint64_t size, uint64_t *out_cpu, uint64_t *out_gpu)
     return BS_CUDA_SUCCESS;
 }
 
-static int slab_is_completely_free(const SlabInfo *s) {
-    return s->cpu_base && s->free_count == 1 && s->frees[0].off == 0 && s->frees[0].len == s->size_bytes;
-}
-
 /* Caller holds g_lock across the successful device sync and this release. */
 static int free_synced_mem_locked(uint64_t ptr) {
     for (size_t i = 0; i < g_alloc_count; ++i) {
         if (g_allocs[i].cpu_ptr == ptr || g_allocs[i].gpu_va == ptr) {
             SlabInfo *s = &g_slabs[g_allocs[i].slab_idx];
             if (s->dedicated) {
-                int err = evict_cached_slab_locked();
-                if (err != BS_CUDA_SUCCESS) return err;
-                if (s->generation != g_ipc.generation) return BS_CUDA_ERROR_LAUNCH_FAILED;
-                if (s->size_bytes <= MAX_CACHED_SLAB_BYTES && !memory_under_pressure()) {
+                if (s->generation == g_ipc.generation) {
+                    int err = evict_cached_slab_locked();
+                    if (err != BS_CUDA_SUCCESS) return err;
+                }
+                /* Eviction can reconnect. The old engine owns all its slab IDs. */
+                if (s->generation != g_ipc.generation || g_ipc.fd < 0) {
+                    unmap_slab(s);
+                } else if (s->size_bytes <= MAX_CACHED_SLAB_BYTES && !memory_under_pressure()) {
                     g_cached_slab = g_allocs[i].slab_idx;
                     g_cached_at = time(NULL);
                 } else {
-                    err = release_engine_slab_locked(s->slab_id);
+                    int err = release_engine_slab_locked(s->slab_id);
                     if (err != BS_CUDA_SUCCESS) return err;
                     unmap_slab(s);
                 }
@@ -851,9 +859,14 @@ static int free_synced_mem_locked(uint64_t ptr) {
                 slab_add_free_range(s, g_allocs[i].off, g_allocs[i].size_bytes);
                 g_allocs[i] = g_allocs[--g_alloc_count];
                 if (slab_is_completely_free(s)) {
+                    if (s->generation != g_ipc.generation) {
+                        unmap_slab(s);
+                        return BS_CUDA_SUCCESS;
+                    }
                     size_t empty_arenas = 0;
                     for (size_t k = 0; k < g_slab_count; ++k) {
-                        if (!g_slabs[k].dedicated && slab_is_completely_free(&g_slabs[k])) {
+                        if (g_slabs[k].generation == g_ipc.generation &&
+                            !g_slabs[k].dedicated && slab_is_completely_free(&g_slabs[k])) {
                             empty_arenas++;
                         }
                     }

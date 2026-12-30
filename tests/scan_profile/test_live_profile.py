@@ -263,10 +263,36 @@ class LiveTests(unittest.TestCase):
         final, = self.root.glob("scan-*")
         self.assertIn("Final report", (final/"timeline.html").read_text())
 
+    def test_render_retries_rotated_trace_with_fresh_counters(self):
+        replacement = self.trace.with_name("bridge-2-test.s1trace")
+        read = pr.records
+
+        def rotate(path, **kwargs):
+            if path == self.trace:
+                rows = read(path, **kwargs)
+                yield next(rows)
+                yield next(rows)
+                rows.close()
+                path.rename(replacement)
+                raise ValueError("Trace changed during read")
+            yield from read(path, **kwargs)
+
+        scans = [span(0, 10), span(10, 20)]
+        done = set()
+        with patch.object(pr, "records", side_effect=rotate) as reads, \
+                patch.object(lp, "report", wraps=lp.report) as reports, \
+                contextlib.redirect_stdout(io.StringIO()):
+            lp.render(self.root, iter(scans), LAUNCHED, done)
+        self.assertEqual([call.args[0] for call in reads.call_args_list], [self.trace, replacement])
+        self.assertEqual([call.args[0].total("launches") for call in reports.call_args_list], [1, 0])
+        self.assertEqual(done, {(w.start_ns, w.end_ns) for w in scans})
+        self.assertEqual(len(list(self.root.glob("scan-*"))), 2)
+
     def test_recover_after_short_read_but_surface_permanent_errors(self):
         done = set()
-        with patch.object(pr, "records", side_effect=ValueError("Trace changed during read")):
+        with patch.object(pr, "records", side_effect=ValueError("Trace changed during read")) as reads:
             lp.render(self.root, [window()], LAUNCHED, done)
+        self.assertEqual(reads.call_count, 2)
         self.assertFalse(done)
         self.write_trace(sample(-90, 0, 1, pr.START), sample(-95, 0, 0, pr.LAUNCH))
         with self.assertRaisesRegex(ValueError, "clock"):

@@ -13,6 +13,7 @@ The bridge keeps one dedicated mapping of up to 16 MiB after a successful device
 | Same at 16 MiB | 8.595 ms | 0.317 ms |
 | Synchronous 4 KiB fill | 128.7 µs | 8.3 µs |
 | Query a completed event | 7.92 µs | 0.26 µs |
+| Query attributes of a registered kernel | 8.24 µs | 0.25 µs |
 | Discover PTX in 227 DLLs | 663 ms | 25 ms warm, 701 ms populating the cache |
 | Parse 411 kernel layouts | 227 ms | 22 ms |
 | Decode 184 raw LZ4 blocks for the audit | 3.76 s | 45 ms |

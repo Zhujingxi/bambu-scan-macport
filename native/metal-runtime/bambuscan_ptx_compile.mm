@@ -381,13 +381,12 @@ static void collect_ptx_from_app_dir(const std::string &app_dir, std::vector<Ptx
         bool read_all = hit || extract_ptx(app_dir, dlls, out);
         std::vector<Dll> after;
         bool verified = list_dlls(app_dir, after);
-        if (discovery_manifest(after) == manifest) {
-            if (complete && read_all && verified) {
-                if (!hit && !path.empty()) store_discovery_cache(path, manifest, out);
-                return;
-            }
-            // Preserve best-effort extraction for inaccessible DLLs, but never cache it.
-            if (attempt == 1) return;
+        if (discovery_manifest(after) == manifest && (!hit || verified)) {
+            // Return fresh results for a stable, partially readable installation.
+            // Only publish snapshots of a fully verified inventory.
+            if (!hit && complete && read_all && verified && !path.empty())
+                store_discovery_cache(path, manifest, out);
+            return;
         }
         out.clear();
     }
