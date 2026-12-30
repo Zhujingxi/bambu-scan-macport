@@ -288,6 +288,26 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(done, {(w.start_ns, w.end_ns) for w in scans})
         self.assertEqual(len(list(self.root.glob("scan-*"))), 2)
 
+    def test_render_marks_missing_trace_incomplete_after_retry(self):
+        missing = self.trace.with_name("bridge-2-test.s1trace")
+        missing.write_bytes(self.trace.read_bytes())
+        missing.chmod(0o600)
+        read = pr.records
+
+        def delete_on_open(path, **kwargs):
+            if path == missing:
+                path.unlink()
+            yield from read(path, **kwargs)
+
+        done = set()
+        with patch.object(pr, "records", side_effect=delete_on_open), \
+                contextlib.redirect_stdout(io.StringIO()):
+            lp.render(self.root, [window()], LAUNCHED, done)
+        partial, = self.root.glob("partial-*")
+        self.assertIn("Incomplete scan", (partial / "report.md").read_text())
+        self.assertFalse(list(self.root.glob("scan-*")))
+        self.assertNotIn((T, T+20*MS), done)
+
     def test_recover_after_short_read_but_surface_permanent_errors(self):
         done = set()
         with patch.object(pr, "records", side_effect=ValueError("Trace changed during read")) as reads:
