@@ -18,6 +18,7 @@ enum WineManagerError: LocalizedError {
     case wineBootFailed(Int32, String)
     case registrySetupFailed(Int32, String)
     case launchFailed(String)
+    case resetFailed
 
     var errorDescription: String? {
         switch self {
@@ -37,6 +38,8 @@ enum WineManagerError: LocalizedError {
             return "Wine registry override setup failed with exit code \(code). Log: \(log)"
         case .launchFailed(let msg):
             return "Failed to launch Bambu Scan under Wine: \(msg)"
+        case .resetFailed:
+            return "Could not confirm that Wine stopped. App data was kept. Close Bambu Scan and try again."
         }
     }
 }
@@ -47,8 +50,14 @@ final class WineManager: @unchecked Sendable {
 
     private let paths = AppPaths.shared
     private let lock = NSLock()
+    // Serializes startup through process registration with teardown. The short-lived
+    // lock above also lets shutdown signal cancellation before waiting for startup.
+    private let lifecycleLock = NSLock()
+    private var shutdownRequested = false
     private var engineProcess: Process?
     private var wineProcess: Process?
+
+    private var isStopping: Bool { lock.withLock { shutdownRequested } }
 
     var runningWinePID: Int32? {
         lock.lock()
@@ -348,6 +357,7 @@ final class WineManager: @unchecked Sendable {
 
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
+            try checkStartup()
             if !proc.isRunning {
                 let logText = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
                 throw WineManagerError.engineFailedToStart("Process exited with \(proc.terminationStatus): \(logText)")
@@ -405,8 +415,7 @@ final class WineManager: @unchecked Sendable {
         ]
         proc.standardOutput = logHandle
         proc.standardError = logHandle
-        try proc.run()
-        proc.waitUntilExit()
+        try runStartupHelper(proc)
         guard proc.terminationStatus == 0 else {
             throw WineManagerError.launchFailed("CUDA shader preparation failed. See \(logURL.path) and engine.log.")
         }
@@ -491,6 +500,9 @@ final class WineManager: @unchecked Sendable {
 
     /// Prepares CUDA shaders, then starts `Bambu Scan.exe` under Wine.
     func launchBambuScan(initialURL: URL? = nil, onTermination: @escaping @Sendable (Int32) -> Void) throws {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        try checkStartup()
         guard paths.isAppInstalled else {
             throw WineManagerError.appNotInstalled(paths.bambuScanExe.path)
         }
@@ -500,8 +512,11 @@ final class WineManager: @unchecked Sendable {
 
         try startEngineIfNeeded()
         try precompileShaders()
+        try checkStartup()
         try startWlanServerIfNeeded()
+        try checkStartup()
         try preparePrefix()
+        try checkStartup()
         try installBundledMesa()
 
         let wineLogURL = paths.logsDir.appendingPathComponent("wine.log")
@@ -525,6 +540,8 @@ final class WineManager: @unchecked Sendable {
         proc.standardError = logHandle
 
         proc.terminationHandler = { [weak self] finished in
+            let reason = finished.terminationReason == .uncaughtSignal ? "uncaught signal" : "exit"
+            fputs("[BambuScanLauncher] Wine process ended: status \(finished.terminationStatus), reason \(reason)\n", stderr)
             try? logHandle.close()
             self?.lock.lock()
             if self?.wineProcess === finished {
@@ -535,15 +552,16 @@ final class WineManager: @unchecked Sendable {
         }
 
         do {
+            try checkStartup()
             try proc.run()
         } catch {
             try? logHandle.close()
             throw WineManagerError.launchFailed(error.localizedDescription)
         }
 
-        lock.lock()
-        wineProcess = proc
-        lock.unlock()
+        lock.withLock {
+            if proc.isRunning { wineProcess = proc }
+        }
     }
 
     /// Forwards a `bambu-scan://` callback URL to the running `Bambu Scan.exe` instance via its single-instance IPC.
@@ -555,6 +573,9 @@ final class WineManager: @unchecked Sendable {
         let scheme = url.scheme ?? "unknown"
         let host = url.host ?? ""
         DispatchQueue.global(qos: .userInitiated).async {
+            self.lifecycleLock.lock()
+            defer { self.lifecycleLock.unlock() }
+            guard !self.isStopping, self.runningWinePID != nil else { return }
             let proc = Process()
             proc.executableURL = wineURL
             proc.arguments = ["C:\\BambuScan\\Bambu Scan.exe", urlString]
@@ -565,10 +586,11 @@ final class WineManager: @unchecked Sendable {
             proc.currentDirectoryURL = self.paths.extractedAppDir
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = FileHandle.nullDevice
+            proc.terminationHandler = { finished in
+                fputs("[BambuScanLauncher] Forwarded \(scheme)://\(host) callback URL (exit \(finished.terminationStatus))\n", stderr)
+            }
             do {
                 try proc.run()
-                proc.waitUntilExit()
-                fputs("[BambuScanLauncher] Forwarded \(scheme)://\(host) callback URL (exit \(proc.terminationStatus))\n", stderr)
             } catch {
                 fputs("[BambuScanLauncher] Failed to forward \(scheme)://\(host) callback URL: \(error.localizedDescription)\n", stderr)
             }
@@ -631,29 +653,83 @@ final class WineManager: @unchecked Sendable {
         return report
     }
 
-    /// Cleanly terminates Wine (`wineserver -k`), `bambuscan-engine`, the in-process CoreWLAN server, and cleans up `Run/` socket files.
-    func shutdownAll() {
+    /// How long to wait before cancelling a normal quit or escalating an explicit reset.
+    /// Bambu Scan logs out of the scanner through the SDK on a normal exit ("Calling the SDK to deinit device" ...
+    /// "End SDK device deinit"), which was measured at 1.8-4.2 s; the margin covers a slow scanner or a busy machine.
+    static let gracefulExitTimeout: TimeInterval = 10.0
+
+    /// Asks `Bambu Scan.exe` to close like a user clicking the window's close button: `taskkill` without `/F` posts
+    /// WM_CLOSE to the process's top-level windows, so the app runs its normal exit path including the scanner deinit.
+    private func requestGracefulClose() {
+        if let wineURL = paths.wineBinaryURL() {
+            runShutdownHelper(wineURL, arguments: ["taskkill", "/IM", "Bambu Scan.exe"])
+        }
+    }
+
+    @discardableResult
+    private func runShutdownHelper(_ executable: URL, arguments: [String]) -> Bool {
+        let proc = Process()
+        proc.executableURL = executable
+        proc.arguments = arguments
+        proc.environment = buildWineEnvironment()
+        proc.currentDirectoryURL = paths.winePrefixDir
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        guard (try? proc.run()) != nil else { return false }
+        guard waitForExit(proc, timeout: 5.0) else {
+            fputs("[BambuScanLauncher] \(executable.lastPathComponent) \(arguments.joined(separator: " ")) timed out\n", stderr)
+            proc.terminate()
+            return false
+        }
+        return proc.terminationStatus == 0
+    }
+
+    private func stopWine(forReset: Bool) -> Bool {
+        let activeWine = lock.withLock { wineProcess }
+
+        if let activeWine, activeWine.isRunning {
+            requestGracefulClose()
+            if !waitForExit(activeWine, timeout: Self.gracefulExitTimeout) {
+                // WM_CLOSE may have opened a save dialog, or the user may have cancelled it.
+                guard forReset else { return false }
+                activeWine.terminate()
+                waitForExit(activeWine, timeout: 2.0)
+            }
+        }
+
+        guard FileManager.default.fileExists(atPath: paths.winePrefixDir.path) else {
+            return activeWine?.isRunning != true
+        }
+        guard let server = paths.wineserverBinaryURL() else { return !forReset }
+        runShutdownHelper(server, arguments: ["-k"])
+        // A kill request alone doesn't establish that the prefix is safe to delete.
+        if forReset && !runShutdownHelper(server, arguments: ["-w"]) { return false }
+        return activeWine?.isRunning != true
+    }
+
+    /// Returns false when Bambu Scan stays open. Preserve the session so the user can finish or retry.
+    @discardableResult
+    func shutdownAll() -> Bool {
+        shutdown(forReset: false)
+    }
+
+    private func shutdown(forReset: Bool) -> Bool {
+        // Leave the gate closed on success, including through reset's directory removal.
+        lock.withLock { shutdownRequested = true }
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        guard stopWine(forReset: forReset) else {
+            // Only a live session can resume. A failed reset during startup must
+            // still reject any launch queued before the reset.
+            lock.withLock { shutdownRequested = wineProcess?.isRunning != true }
+            return false
+        }
+
         lock.lock()
-        let activeWine = wineProcess
         let activeEngine = engineProcess
         wineProcess = nil
         engineProcess = nil
         lock.unlock()
-
-        if let activeWine, activeWine.isRunning {
-            activeWine.terminate()
-            waitForExit(activeWine, timeout: 2.0)
-        }
-
-        if let wineserverURL = paths.wineserverBinaryURL(),
-           FileManager.default.fileExists(atPath: paths.winePrefixDir.path) {
-            _ = try? runAndCapture(
-                executable: wineserverURL,
-                arguments: ["-k"],
-                environment: buildWineEnvironment(),
-                workingDirectory: paths.winePrefixDir
-            )
-        }
 
         bs_wlan_server_stop()
 
@@ -672,11 +748,13 @@ final class WineManager: @unchecked Sendable {
         try? FileManager.default.removeItem(at: paths.wlanSocketURL)
         try? FileManager.default.removeItem(at: paths.engineSocketURL)
         try? FileManager.default.removeItem(at: paths.enginePidFile)
+        return true
     }
 
     /// Shuts down runtime processes and removes `~/Library/Application Support/BambuScan/` completely.
+    /// Shutdown can block for 20 s or more in the worst case (see `shutdownAll()`), so the GUI calls it off the main thread.
     func resetAppData() throws {
-        shutdownAll()
+        guard shutdown(forReset: true) else { throw WineManagerError.resetFailed }
         if FileManager.default.fileExists(atPath: paths.baseDir.path) {
             try FileManager.default.removeItem(at: paths.baseDir)
         }
@@ -855,6 +933,25 @@ final class WineManager: @unchecked Sendable {
         return !proc.isRunning
     }
 
+    private func checkStartup() throws {
+        if isStopping { throw CancellationError() }
+    }
+
+    // Shader compilation can take minutes, and prefix tools can block waiting for Wine.
+    private func runStartupHelper(_ proc: Process) throws {
+        try checkStartup()
+        try proc.run()
+        while !waitForExit(proc, timeout: 0.1) {
+            guard isStopping else { continue }
+            proc.terminate()
+            if !waitForExit(proc, timeout: 2.0) {
+                kill(proc.processIdentifier, SIGKILL)
+                proc.waitUntilExit()
+            }
+            throw CancellationError()
+        }
+    }
+
     private func runAndCapture(
         executable: URL,
         arguments: [String],
@@ -866,12 +963,15 @@ final class WineManager: @unchecked Sendable {
         proc.arguments = arguments
         proc.environment = environment
         proc.currentDirectoryURL = workingDirectory
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = pipe
-        try proc.run()
-        proc.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        // Wine descendants can keep a pipe open after the helper exits, blocking shutdown on EOF.
+        guard let file = tmpfile() else { throw POSIXError(.EIO) }
+        defer { fclose(file) }
+        let output = FileHandle(fileDescriptor: fileno(file), closeOnDealloc: false)
+        proc.standardOutput = output
+        proc.standardError = output
+        try runStartupHelper(proc)
+        try output.seek(toOffset: 0)
+        let data = try output.readToEnd() ?? Data()
         let text = String(data: data, encoding: .utf8) ?? ""
         return (proc.terminationStatus, text)
     }

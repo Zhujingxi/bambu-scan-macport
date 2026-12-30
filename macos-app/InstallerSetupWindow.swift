@@ -25,7 +25,7 @@ final class InstallerSetupWindowController: NSWindowController {
     private let chooseLocalButton = NSButton(title: "Choose Local Installer (.exe)...", target: nil, action: nil)
 
     private var locationAuthObserver: NSObjectProtocol?
-    private var isBusy = false
+    private(set) var isBusy = false
 
     init(onSetupComplete: @escaping () -> Void) {
         self.onSetupComplete = onSetupComplete
