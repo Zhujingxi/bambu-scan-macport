@@ -5,6 +5,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="0.1.2"
 APP_NAME="Bambu Scan (macport).app"
 DIST_DIR="$ROOT/dist"
+if [[ "${BAMBUSCAN_PROFILE:-0}" == "1" ]]; then
+  DIST_DIR="$DIST_DIR/profile"
+fi
 BUILD_DIR="$ROOT/build"
 APP_DIR="$DIST_DIR/$APP_NAME"
 DMG_PATH="$DIST_DIR/BambuScan-${VERSION}-arm64.dmg"
@@ -22,10 +25,11 @@ echo "==> Ensuring fresh build artifacts"
 ALLOW_PARTIAL="$ALLOW_PARTIAL" "$ROOT/scripts/build_all.sh"
 
 echo "==> Assembling $APP_DIR"
-rm -rf "$APP_DIR" "$DMG_STAGE"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$DMG_STAGE"
+rm -rf "$APP_DIR"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp -f "$ROOT/packaging/Info.plist" "$APP_DIR/Contents/Info.plist"
+cp -f "$ROOT/packaging/S1_HELPER_NOTICE.txt" "$APP_DIR/Contents/Resources/"
 install -m 755 "$ROOT/packaging/bambu-scan-open-studio" "$APP_DIR/Contents/Resources/"
 cp -f "$BUILD_DIR/bin/BambuScanLauncher" "$APP_DIR/Contents/MacOS/BambuScanLauncher"
 chmod 755 "$APP_DIR/Contents/MacOS/BambuScanLauncher"
@@ -75,6 +79,9 @@ if [[ -d "$WINE_SRC" ]]; then
       cp -f "$plugin" "$WINE_DEST/lib/wine/x86_64-unix/"
     fi
   done
+  if [[ "${BAMBUSCAN_PROFILE:-0}" == "1" ]]; then
+    python3 "$ROOT/tools/scan_profile/build_bridge.py" "$WINE_DEST/lib/wine/x86_64-unix/cudart64_12.so"
+  fi
 
   # OpenGL 4.6: macOS OpenGL stops at 4.1 but SceneRenderer's shaders need GLSL 440-460, so ship
   # Mesa's llvmpipe opengl32 (MIT). The launcher copies it next to Bambu Scan.exe (opengl32=n,b).
@@ -119,7 +126,7 @@ if [[ -d "$WINE_SRC" ]]; then
       fi
     fi
   done < <(find "$WINE_DEST" -type f \( -perm -111 -o -name "*.dylib" -o -name "*.so" \) -print0)
-elif [[ "$ALLOW_PARTIAL" != "1" ]]; then
+elif [[ "$ALLOW_PARTIAL" != "1" || "${BAMBUSCAN_PROFILE:-0}" == "1" ]]; then
   echo "ERROR: Wine runtime not found at $WINE_SRC" >&2
   exit 1
 else
@@ -138,7 +145,14 @@ codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements "$ROOT
 
 codesign --verify --strict --verbose=2 "$APP_DIR"
 
+if [[ "${BAMBUSCAN_PROFILE:-0}" == "1" ]]; then
+  echo "==> Profiling app ready: $APP_DIR"
+  exit 0
+fi
+
 echo "==> Creating compressed DMG ($DMG_PATH)"
+rm -rf "$DMG_STAGE"
+mkdir -p "$DMG_STAGE"
 ditto "$APP_DIR" "$DMG_STAGE/$APP_NAME"
 ln -s /Applications "$DMG_STAGE/Applications"
 rm -f "$DMG_PATH"

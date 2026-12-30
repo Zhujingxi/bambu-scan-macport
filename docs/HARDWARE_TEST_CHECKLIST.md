@@ -304,6 +304,22 @@ WINEPREFIX="$HOME/Library/Application Support/BambuScan/WinePrefix" LIBUSB_DEBUG
 
 While the app runs, `ioreg -p IOService -l -w0 -r -n "Bambu Lab S1"` shows `winedevice.exe` user clients on each interface; their `IOMemoryDescriptor` counters grow with traffic. Only one process can own the device: quit other USB tools first.
 
+#### Infrared speckle crash reproduction
+
+[TommyZihao's v1.2.0 test notes](https://github.com/TommyZihao/Bambu-Scan-for-Mac/blob/8a5bafe54e9989118a20f16d1613ff49a65a178f/docs/TESTING.md) describe two wired runs with texture enabled. Both logged one successful match at index 0 followed by an access fault in `stitch_glide.dll`. The published report leaves the fault offset and root cause open.
+
+1. Start with the standard app and a new project on the wired S1. Record the app and Windows software versions, preset and lighting. Keep the object and preset fixed and repeat infrared scanning with texture on and off. Run a blue laser control. Use a fresh launch for each run and record whether pause, save and reopen succeed.
+2. Before each relaunch, preserve `Logs/wine.log` and the matching `WinePrefix/drive_c/users/<username>/AppData/Local/BambuScan/Log/YYYYMMDD_HHMMSS/plugin_match_speckle.log` under the app data directory. Relaunching truncates the Wine log. Use the two files from a single infrared run together.
+
+   ```bash
+   python3 -B tools/scan_profile/speckle_triage.py \
+     --wine-log /path/to/run/wine.log --speckle-log /path/to/run/plugin_match_speckle.log
+   ```
+
+3. If a fault lacks a backtrace, repeat with `open --env BAMBUSCAN_WINEDEBUG=-all,+seh,+loaddll "/Applications/Bambu Scan (macport).app"`. Check that Wine loads the packaged `vcomp140.dll` proxy. Compare the faulting module and relative offset for the same Windows build across runs. The earlier OpenMP case at `stitch_glide.dll+0xe279a` has a separate regression test in [vcomp_test.c](../tests/gui_harness/vcomp_test.c). Run it using section 4.4 if that offset recurs.
+
+The tool summarizes complete records in the last 4 MiB of the plugin log and the last 12 MiB of Wine output. It reports an offset only for a matching top frame of the last unhandled exception. Share the summary and settings, keeping raw logs with private identifiers local.
+
 ### 6.2 Hardware-Day Wi-Fi 6 Bring-Up Sequence
 
 1. **Pre-check**: Confirm `Bambu Scan (macport).app` launches cleanly, **Wi-Fi Location: Authorized** is active in the menu bar, `Cache/Metal/` has pre-warmed `.binarchive` files, and `en0` (Ethernet) does not conflict with the scanner AP subnet on `en1`.
