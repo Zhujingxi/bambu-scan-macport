@@ -117,7 +117,10 @@ typedef struct HostRegRec {
     uint64_t dev_ptr;
 } HostRegRec;
 
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_default_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t *g_active_lock = &g_default_lock;
+#define g_lock (*g_active_lock)
+
 static BsIpcClient g_ipc = { PTHREAD_MUTEX_INITIALIZER, -1, 0 };
 static int g_initialized = 0;
 static BsInitResp g_init_resp;
@@ -151,6 +154,23 @@ static int cuda_trace_on(void) {
     return on;
 }
 #define CUDA_TRACE(...) do { if (cuda_trace_on()) fprintf(stderr, "[cudart] " __VA_ARGS__); } while (0)
+
+#ifdef PTHREAD_MUTEX_POLICY_FAIRSHARE_NP
+/* Long device and stream syncs hold g_lock. Prefer FAIRSHARE so repeated syncs
+ * cannot jump ahead of waiting threads. Select the separate mutex at load time
+ * only after it initializes successfully, keeping the static default on error. */
+__attribute__((constructor)) static void glock_init_fair(void) {
+    static pthread_mutex_t fair_lock;
+    pthread_mutexattr_t attr;
+    int rc = pthread_mutexattr_init(&attr);
+    if (rc != 0) { CUDA_TRACE("g_lock: mutexattr_init failed (%d), keeping default policy\n", rc); return; }
+    rc = pthread_mutexattr_setpolicy_np(&attr, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
+    if (rc == 0) rc = pthread_mutex_init(&fair_lock, &attr);
+    pthread_mutexattr_destroy(&attr);
+    if (rc == 0) g_active_lock = &fair_lock;
+    else CUDA_TRACE("g_lock: fairshare policy not applied (%d), keeping default policy\n", rc);
+}
+#endif
 
 static inline uint64_t align_up_u64(uint64_t v, uint64_t a) {
     if (a <= 1) return v;

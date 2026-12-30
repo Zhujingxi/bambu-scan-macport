@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -517,6 +518,43 @@ DONE_G:
     st.global.u32 [%rd3], %r3;
     ret;
 }
+
+// --lock-stress: one threadgroup spins `iters` dependent xorshift rounds (iters ~ GPU time), then thread 0 writes
+// out[1] = state and out[0] = 0xC0FFEE01 (sentinel). iters=1 is the "mini kernel".
+.visible .entry k_lock_spin(
+    .param .u64 p_out,
+    .param .u32 p_iters
+)
+{
+    .reg .pred %p<3>;
+    .reg .u32 %r<8>;
+    .reg .u64 %rd<2>;
+
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r1, [p_iters];
+    mov.u32 %r2, %tid.x;
+    add.u32 %r3, %r2, 0x9E3779B9;
+    mov.u32 %r4, 0;
+SPIN:
+    setp.ge.u32 %p1, %r4, %r1;
+    @%p1 bra SPIN_END;
+    shl.b32 %r5, %r3, 13;
+    xor.b32 %r3, %r3, %r5;
+    shr.u32 %r5, %r3, 17;
+    xor.b32 %r3, %r3, %r5;
+    shl.b32 %r5, %r3, 5;
+    xor.b32 %r3, %r3, %r5;
+    add.u32 %r4, %r4, 1;
+    bra SPIN;
+SPIN_END:
+    setp.ne.u32 %p2, %r2, 0;
+    @%p2 bra SPIN_DONE;
+    st.global.u32 [%rd1+4], %r3;
+    mov.u32 %r6, 0xC0FFEE01;
+    st.global.u32 [%rd1], %r6;
+SPIN_DONE:
+    ret;
+}
 )";
 
 static void stub_uva_fp64() {}
@@ -527,8 +565,213 @@ static void stub_surface_rw() {}
 static void stub_surface_read() {}
 static void stub_spill_40k() {}
 static void stub_func_local_test() {}
+static void stub_lock_spin() {}
+
+// ---------------------------------------------------------------------------------------------------------------
+// --lock-stress: reproduces the g_lock / IPC bottleneck of the cudart replacement without a scanner.
+//   cudart_test.exe --lock-stress [--spin-ms=400] [--reps=20] [--expect-max-ms=N] [--expect-max-spins=X]
+// Must be argv[1] (no other mode flag, so not combinable with --precompiled) and needs a normal run:
+// BAMBUSCAN_REQUIRE_PRECOMPILED must be unset (the spin kernel is JIT-compiled). Via the wrapper:
+//   tests/cudart_harness/run_wine_test.sh --lock-stress --expect-max-spins=2.5
+// Output is one machine-readable line per test:
+//   LOCKSTRESS T1 n=.. p50=..ms p95=..ms max=..ms over50=.. [s_rep_ms=.. reps=..]
+// s_rep_ms is the mean duration of one S round (spin kernel + sync, including contention), i.e. roughly one spin.
+// Pass/fail criteria (optional, both may be combined; default is measurement only):
+//   --expect-max-ms=N      max latency must be < N ms (absolute)
+//   --expect-max-spins=X   max latency must be < X * s_rep_ms (relative to the measured spin, more robust)
+// Expectation: with the fair g_lock, T1 max is about 1x spin and T2 max up to about 2x spin (the GPU queue
+// serializes the R kernel behind S's spin). Without it (FIRSTFIT) the max reaches 3-10x spin. X=2.5 separates the two.
+//   T1  S: reps x (spin kernel on s1 + cudaDeviceSynchronize)   M: cudaMemGetInfo @ ~100 Hz -> M latency
+//   T2  S: reps x (spin kernel on s1 + cudaStreamSynchronize(s1))
+//       R: mini kernel on s2 + cudaStreamSynchronize(s2) @ ~60 Hz -> R latency (M runs too, reported as T2M)
+// ---------------------------------------------------------------------------------------------------------------
+static LARGE_INTEGER g_ls_qpf;
+static double ls_ms_since(const LARGE_INTEGER &t0) {
+    LARGE_INTEGER t1;
+    QueryPerformanceCounter(&t1);
+    return (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)g_ls_qpf.QuadPart;
+}
+
+struct StressCtx {
+    void *s1 = nullptr, *s2 = nullptr;
+    uint32_t *out_s = nullptr, *out_r = nullptr;
+    uint32_t iters = 0;
+    int reps = 20;
+    bool stream_sync = false;          // S uses cudaStreamSynchronize(s1) instead of cudaDeviceSynchronize
+    volatile LONG s_done = 0;
+    volatile LONG failed = 0;
+    std::vector<double> m_lat, r_lat;  // ms
+    double s_total_ms = 0;
+};
+
+static int stress_launch_spin(uint32_t *out, uint32_t iters, void *stream) {
+    void *args[] = { &out, &iters };
+    return cudaLaunchKernel((const void *)&stub_lock_spin, dim3(1), dim3(32), args, 0, stream);
+}
+
+static bool stress_check_sentinel(uint32_t *out, const char *who) {
+    if (out[0] != 0xC0FFEE01u) {
+        fprintf(stderr, "lock-stress: %s sentinel missing (got 0x%08x)\n", who, out[0]);
+        return false;
+    }
+    out[0] = 0;
+    return true;
+}
+
+static DWORD WINAPI stress_s_thread(LPVOID p) {
+    StressCtx *c = (StressCtx *)p;
+    LARGE_INTEGER t0;
+    QueryPerformanceCounter(&t0);
+    for (int i = 0; i < c->reps && !c->failed; ++i) {
+        int e = stress_launch_spin(c->out_s, c->iters, c->s1);
+        if (e == 0) e = c->stream_sync ? cudaStreamSynchronize(c->s1) : cudaDeviceSynchronize();
+        if (e != 0 || !stress_check_sentinel(c->out_s, "S")) { fprintf(stderr, "lock-stress: S failed (%d)\n", e); InterlockedExchange(&c->failed, 1); }
+    }
+    c->s_total_ms = ls_ms_since(t0);
+    InterlockedExchange(&c->s_done, 1);
+    return 0;
+}
+
+static DWORD WINAPI stress_m_thread(LPVOID p) {
+    StressCtx *c = (StressCtx *)p;
+    while (!c->s_done) {
+        size_t f = 0, t = 0;
+        LARGE_INTEGER t0;
+        QueryPerformanceCounter(&t0);
+        int e = cudaMemGetInfo(&f, &t);
+        double ms = ls_ms_since(t0);
+        if (e != 0) { InterlockedExchange(&c->failed, 1); break; }
+        c->m_lat.push_back(ms);
+        Sleep(10);
+    }
+    return 0;
+}
+
+static DWORD WINAPI stress_r_thread(LPVOID p) {
+    StressCtx *c = (StressCtx *)p;
+    while (!c->s_done) {
+        LARGE_INTEGER t0;
+        QueryPerformanceCounter(&t0);
+        int e = stress_launch_spin(c->out_r, 1, c->s2);
+        if (e == 0) e = cudaStreamSynchronize(c->s2);
+        double ms = ls_ms_since(t0);
+        if (e != 0 || !stress_check_sentinel(c->out_r, "R")) { InterlockedExchange(&c->failed, 1); break; }
+        c->r_lat.push_back(ms);
+        Sleep(16);
+    }
+    return 0;
+}
+
+static bool stress_report(const char *name, std::vector<double> v, const StressCtx &c, double expect_max_ms, double expect_max_spins) {
+    if (v.empty()) { printf("LOCKSTRESS %s n=0 (no samples)\n", name); return false; }
+    std::sort(v.begin(), v.end());
+    auto pct = [&](double q) { return v[std::min(v.size() - 1, (size_t)(q * (double)v.size()))]; };
+    size_t over = 0;
+    for (double x : v) over += x > 50.0;
+    printf("LOCKSTRESS %s n=%zu p50=%.1fms p95=%.1fms max=%.1fms over50=%zu s_rep_ms=%.1f reps=%d\n", name, v.size(),
+           pct(0.50), pct(0.95), v.back(), over, c.s_total_ms / c.reps, c.reps);
+    bool ok = expect_max_ms <= 0 || v.back() < expect_max_ms;
+    if (expect_max_spins > 0 && v.back() >= expect_max_spins * (c.s_total_ms / c.reps)) ok = false;
+    return ok;
+}
+
+static int run_lock_stress(int argc, char **argv) {
+    double spin_target_ms = 400.0, expect_max_ms = 0.0, expect_max_spins = 0.0;
+    int reps = 20;
+    for (int i = 2; i < argc; ++i) {
+        if (!strncmp(argv[i], "--spin-ms=", 10)) spin_target_ms = atof(argv[i] + 10);
+        else if (!strncmp(argv[i], "--reps=", 7)) reps = atoi(argv[i] + 7);
+        else if (!strncmp(argv[i], "--expect-max-ms=", 16)) expect_max_ms = atof(argv[i] + 16);
+        else if (!strncmp(argv[i], "--expect-max-spins=", 19)) expect_max_spins = atof(argv[i] + 19);
+        else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
+    }
+    QueryPerformanceFrequency(&g_ls_qpf);
+    setbuf(stdout, nullptr);
+    printf("=== BambuScan cudart lock stress (reps=%d, spin target %.0f ms%s) ===\n", reps, spin_target_ms,
+           expect_max_ms > 0 || expect_max_spins > 0 ? ", max-latency criterion ON" : ", measurement only");
+
+    std::string ptx = std::string("// cold-salt-") +
+        std::to_string((long long)std::chrono::steady_clock::now().time_since_epoch().count()) + "\n" + TEST_PTX;
+    FatBinBuilder fb;
+    fb.build(ptx.c_str());
+    void **h = __cudaRegisterFatBinary(&fb.wrapper);
+    __cudaRegisterFatBinaryEnd(h);
+    if (!h || !*h) { fprintf(stderr, "Fatbin registration failed!\n"); return 1; }
+    __cudaRegisterFunction(h, (const char *)&stub_lock_spin, (char *)"k_lock_spin", "k_lock_spin", -1, 0, 0, 0, 0, 0);
+
+    StressCtx c;
+    CHECK(cudaStreamCreate(&c.s1));
+    CHECK(cudaStreamCreate(&c.s2));
+    CHECK(cudaMalloc((void **)&c.out_s, 64));
+    CHECK(cudaMalloc((void **)&c.out_r, 64));
+    c.out_s[0] = c.out_r[0] = 0;
+
+    // Calibrate iters so one spin kernel + sync takes ~spin_target_ms of GPU time (loop is linear in iters).
+    uint32_t iters = 1u << 20;
+    double ms = 0;
+    for (int round = 0; round < 8; ++round) {
+        LARGE_INTEGER t0;
+        CHECK(cudaDeviceSynchronize());
+        QueryPerformanceCounter(&t0);
+        CHECK(stress_launch_spin(c.out_s, iters, c.s1));
+        CHECK(cudaDeviceSynchronize());
+        ms = ls_ms_since(t0);
+        if (!stress_check_sentinel(c.out_s, "calibration")) return 1;
+        if (ms >= 100.0) break;
+        iters = (uint32_t)std::min<double>(4e9, (double)iters * std::min(16.0, std::max(2.0, 150.0 / std::max(ms, 1.0))));
+    }
+    iters = (uint32_t)std::min<double>(4e9, (double)iters * spin_target_ms / std::max(ms, 1.0));
+    {
+        LARGE_INTEGER t0;
+        QueryPerformanceCounter(&t0);
+        CHECK(stress_launch_spin(c.out_s, iters, c.s1));
+        CHECK(cudaDeviceSynchronize());
+        ms = ls_ms_since(t0);
+        if (!stress_check_sentinel(c.out_s, "calibration")) return 1;
+    }
+    c.iters = iters;
+    c.reps = reps;
+    printf("calibration: iters=%u -> spin kernel + sync = %.1f ms\n", iters, ms);
+
+    bool ok = true;
+    for (int test = 1; test <= 2; ++test) {
+        c.s_done = 0; c.failed = 0; c.m_lat.clear(); c.r_lat.clear();
+        c.stream_sync = test == 2;
+        HANDLE th[3];
+        int n = 0;
+        th[n++] = CreateThread(nullptr, 0, stress_s_thread, &c, 0, nullptr);
+        Sleep(20);  // let S enter its first sync
+        th[n++] = CreateThread(nullptr, 0, stress_m_thread, &c, 0, nullptr);
+        if (test == 2) th[n++] = CreateThread(nullptr, 0, stress_r_thread, &c, 0, nullptr);
+        WaitForMultipleObjects(n, th, TRUE, INFINITE);
+        for (int i = 0; i < n; ++i) CloseHandle(th[i]);
+        if (c.failed) { fprintf(stderr, "lock-stress: T%d failed\n", test); return 1; }
+        if (test == 1) {
+            ok &= stress_report("T1", c.m_lat, c, expect_max_ms, expect_max_spins);
+        } else {
+            ok &= stress_report("T2", c.r_lat, c, expect_max_ms, expect_max_spins);
+            stress_report("T2M", c.m_lat, c, 0, 0);
+        }
+    }
+    CHECK(cudaFree(c.out_s));
+    CHECK(cudaFree(c.out_r));
+    CHECK(cudaStreamDestroy(c.s1));
+    CHECK(cudaStreamDestroy(c.s2));
+    __cudaUnregisterFatBinary(h);
+    if (!ok) {
+        printf("LOCKSTRESS FAIL: max latency over limit (");
+        if (expect_max_ms > 0) printf("expect-max-ms=%.1f", expect_max_ms);
+        if (expect_max_ms > 0 && expect_max_spins > 0) printf(", ");
+        if (expect_max_spins > 0) printf("expect-max-spins=%.2f", expect_max_spins);
+        printf(")\n");
+        return 1;
+    }
+    printf("LOCKSTRESS DONE\n");
+    return 0;
+}
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--lock-stress") == 0) return run_lock_stress(argc, argv);
     if (argc == 2 && strcmp(argv[1], "--dump-ptx") == 0) {
         fputs(TEST_PTX, stdout);
         return 0;
