@@ -14,7 +14,7 @@ typedef uint32_t (*unixlib_entry_t)(void *args);
 #define WINE_STATUS_INVALID_PARAMETER 0xC000000Du
 #define WINE_STATUS_NO_MEMORY         0xC0000017u
 
-static BsIpcClient g_ipc_client = { PTHREAD_MUTEX_INITIALIZER, -1, 1 };
+static BsIpcClient g_ipc_client = { PTHREAD_MUTEX_INITIALIZER, -1, 1, 0 };
 
 static uint32_t sr_unix_attach(void *args) {
     (void)args;

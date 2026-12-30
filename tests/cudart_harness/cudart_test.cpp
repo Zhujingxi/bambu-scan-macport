@@ -84,6 +84,7 @@ extern "C" {
     int     __stdcall cudaMemcpy(void *dst, const void *src, size_t count, int kind);
     int     __stdcall cudaMemcpyAsync(void *dst, const void *src, size_t count, int kind, void *stream);
     int     __stdcall cudaMemcpyToSymbol(const void *sym, const void *src, size_t count, size_t off, int kind);
+    int     __stdcall cudaMemset(void *dst, int val, size_t count);
     int     __stdcall cudaMemsetAsync(void *dst, int val, size_t count, void *stream);
     int     __stdcall cudaLaunchKernel(const void *func, dim3 gridDim, dim3 blockDim, void **args, size_t sharedMem, void *stream);
     int     __stdcall cudaFuncGetAttributes(void *attr, const void *func);
@@ -826,6 +827,20 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    // A synchronous fill must observe a preceding queued fill on the same stream.
+    {
+        uint8_t *bytes = nullptr;
+        CHECK(cudaMalloc((void **)&bytes, 4096));
+        CHECK(cudaMemset(bytes, 0x1ab, 4096));
+        if (bytes[0] != 0xab || bytes[4095] != 0xab) return 1;
+        CHECK(cudaMemsetAsync(bytes, 0x12, 4096, nullptr));
+        CHECK(cudaMemset(bytes + 4, 0x34, 4088));
+        CHECK(cudaMemset(bytes + 7, 0x56, 1));
+        if (bytes[0] != 0x12 || bytes[4] != 0x34 || bytes[7] != 0x56 ||
+            bytes[4091] != 0x34 || bytes[4095] != 0x12) return 1;
+        CHECK(cudaFree(bytes));
+    }
+
     const size_t dedicated_bytes = 16 * 1024 * 1024;
     for (int cycle = 0; cycle < 4; ++cycle) {
         void *first = nullptr, *second = nullptr;
@@ -1357,6 +1372,18 @@ int main(int argc, char **argv) {
             return 1;
         }
         printf("12. CUDA-GL Interop 4x4 GL_R32F, live while mapped: gl[0]=%u gl[15]=%u OK\n", gl_pixels[0], gl_pixels[15]);
+
+        // Unmap itself is the first synchronization after this surface write.
+        CHECK(cudaGraphicsMapResources(1, &gl_res, nullptr));
+        CHECK(cudaDestroySurfaceObject(gl_surf));
+        CHECK(cudaCreateSurfaceObject(&gl_surf, &grd));
+        CHECK(cudaLaunchKernel((const void *)&stub_surface_rw, dim3(1), dim3(4, 4, 1), args_gl, 0, nullptr));
+        CHECK(cudaGraphicsUnmapResources(1, &gl_res, nullptr));
+        read_tex();
+        if (gl_pixels[0] != 100u || gl_pixels[15] != 106u) {
+            fprintf(stderr, "Test 12 dirty unmap mismatch: gl[0]=%u gl[15]=%u\n", gl_pixels[0], gl_pixels[15]);
+            return 1;
+        }
 
         CHECK(cudaFree(d_fill));
         CHECK(cudaFree(d_gl_out));

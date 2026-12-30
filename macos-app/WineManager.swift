@@ -411,6 +411,7 @@ final class WineManager: @unchecked Sendable {
         proc.executableURL = compilerURL
         proc.arguments = [
             "--app-dir", paths.extractedAppDir.path,
+            "--cache-dir", paths.metalCacheDir.path,
             "--engine-socket", paths.engineSocketPath,
         ]
         proc.standardOutput = logHandle

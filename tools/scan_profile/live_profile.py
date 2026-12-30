@@ -15,10 +15,10 @@ import tempfile
 import time
 
 if __package__:
-    from .profile_report import RECORD, Timeline, report, timeline_html
+    from .profile_report import RECORD, Timeline, ingest_timelines, report, timeline_html
     from .scan_windows import read_windows
 else:
-    from profile_report import RECORD, Timeline, report, timeline_html
+    from profile_report import RECORD, Timeline, ingest_timelines, report, timeline_html
     from scan_windows import read_windows
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -70,6 +70,7 @@ def _render(session, windows, launched, done, *, preview, allow_partial):
             paths.append(path)
     if not paths:
         return
+    timelines = []
     for w in windows:
         key = w.start_ns, w.end_ns
         if (key in done or w.paused_ns is None or
@@ -78,17 +79,22 @@ def _render(session, windows, launched, done, *, preview, allow_partial):
             continue
         if not allow_partial and (not w.complete or incomplete):
             continue
-        data = Timeline(w)
-        try:
-            data.ingest(paths)
-        except FileNotFoundError:
+        timelines.append(Timeline(w))
+    try:
+        ingest_timelines(timelines, paths)
+    except FileNotFoundError:
+        return
+    except ValueError as error:
+        # A concurrent truncation can invalidate a size-bounded read.
+        # Keep format, privacy and clock errors fatal.
+        if str(error) in ("Empty trace", "Trace changed during read"):
             return
-        except ValueError as error:
-            # A concurrent truncation can invalidate a size-bounded read.
-            # Keep format, privacy and clock errors fatal.
-            if str(error) in ("Empty trace", "Trace changed during read"):
-                return
-            raise
+        raise
+    for data in timelines:
+        w = data.window
+        key = w.start_ns, w.end_ns
+        if key in done:
+            continue
         if (not data.sources or data.first is None or data.first < launched
                 or data.first > w.end_ns or data.last < w.start_ns):
             continue

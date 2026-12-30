@@ -1,3 +1,4 @@
+#import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "bs_metal_server.h"
@@ -10,7 +11,9 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -50,19 +53,28 @@ struct ModResult {
     std::string error;
 };
 
-static std::vector<uint8_t> read_file_bytes(const std::string &path) {
-    FILE *f = fopen(path.c_str(), "rb");
-    if (!f) return {};
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    std::vector<uint8_t> buf((size_t)(sz > 0 ? sz : 0));
-    if (sz > 0) {
-        size_t r = fread(buf.data(), 1, (size_t)sz, f);
-        buf.resize(r);
+using FileStamp = std::array<uint64_t, 7>;
+
+static FileStamp file_stamp(const struct stat &st) {
+    return {(uint64_t)st.st_dev, st.st_ino, (uint64_t)st.st_size,
+            (uint64_t)st.st_ctimespec.tv_sec, (uint64_t)st.st_ctimespec.tv_nsec,
+            (uint64_t)st.st_mtimespec.tv_sec, (uint64_t)st.st_mtimespec.tv_nsec};
+}
+
+static bool read_file_bytes(const std::string &path, std::vector<uint8_t> &buf,
+                            const FileStamp *expected = nullptr) {
+    std::unique_ptr<FILE, decltype(&fclose)> f(fopen(path.c_str(), "rb"), fclose);
+    struct stat st;
+    if (!f || fstat(fileno(f.get()), &st) || !S_ISREG(st.st_mode) ||
+        (expected && file_stamp(st) != *expected)) return false;
+    buf.resize(st.st_size);
+    if (buf.empty()) return true;
+    size_t count = fread(buf.data(), 1, buf.size(), f.get());
+    if (count != buf.size()) {
+        buf.resize(count);
+        return false;
     }
-    fclose(f);
-    return buf;
+    return !expected || (fstat(fileno(f.get()), &st) == 0 && file_stamp(st) == *expected);
 }
 
 static int lz4_decompress_block(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap, size_t *out_len) {
@@ -136,7 +148,8 @@ static void collect_ptx_from_ptx_dir(const std::string &root, std::vector<PtxIte
         closedir(sd);
         std::sort(files.begin(), files.end());
         for (const auto &fn : files) {
-            std::vector<uint8_t> raw = read_file_bytes(dpath + "/" + fn);
+            std::vector<uint8_t> raw;
+            read_file_bytes(dpath + "/" + fn, raw);
             std::string txt((const char *)raw.data(), raw.size());
             while (!txt.empty() && txt.back() == '\0') txt.pop_back();
             out.push_back({dll, fn, std::move(txt)});
@@ -144,27 +157,49 @@ static void collect_ptx_from_ptx_dir(const std::string &root, std::vector<PtxIte
     }
 }
 
-static void collect_ptx_from_app_dir(const std::string &app_dir, std::vector<PtxItem> &out) {
+struct Dll {
+    std::string name;
+    FileStamp stamp;
+};
+
+static bool list_dlls(const std::string &app_dir, std::vector<Dll> &dlls) {
     DIR *d = opendir(app_dir.c_str());
-    if (!d) return;
-    std::vector<std::string> dlls;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != nullptr) {
+    if (!d) return false;
+    bool complete = true;
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(d);
+        if (!ent) {
+            if (errno) complete = false;
+            break;
+        }
         std::string fn = ent->d_name;
         if (fn.size() > 4 &&
             strcasecmp(fn.substr(fn.size() - 4).c_str(), ".dll") == 0 &&
-            strcasecmp(fn.c_str(), "nvinfer_10.dll") != 0 &&
             strncasecmp(fn.c_str(), "nvinfer", 7) != 0) {
-            dlls.push_back(fn);
+            struct stat st;
+            if (fstatat(dirfd(d), fn.c_str(), &st, 0) != 0) {
+                complete = false;
+            } else if (S_ISREG(st.st_mode)) {
+                dlls.push_back({fn, file_stamp(st)});
+            }
         }
     }
     closedir(d);
-    std::sort(dlls.begin(), dlls.end());
+    std::sort(dlls.begin(), dlls.end(), [](const Dll &a, const Dll &b) { return a.name < b.name; });
+    return complete;
+}
 
+static bool extract_ptx(const std::string &app_dir, const std::vector<Dll> &dlls, std::vector<PtxItem> &out) {
+    bool complete = true;
     const uint8_t magic[4] = { 0x50, 0xed, 0x55, 0xba }; // LE 0xba55ed50
-    for (const auto &fn : dlls) {
-        std::string full = app_dir + "/" + fn;
-        std::vector<uint8_t> bin = read_file_bytes(full);
+    for (const auto &dll : dlls) {
+        const auto &fn = dll.name;
+        std::vector<uint8_t> bin;
+        if (!read_file_bytes(app_dir + "/" + fn, bin, &dll.stamp)) {
+            complete = false;
+            continue;
+        }
         if (bin.size() < 64) continue;
         std::string dll_stem = fn.substr(0, fn.size() - 4);
         uint32_t mod_idx = 0;
@@ -174,12 +209,14 @@ static void collect_ptx_from_app_dir(const std::string &app_dir, std::vector<Ptx
             const uint8_t *hit = (const uint8_t *)memmem(bin.data() + pos, bin.size() - pos, magic, 4);
             if (!hit) break;
             size_t foff = (size_t)(hit - bin.data());
+            if (bin.size() - foff < 16) break;
             uint16_t ver = 0, hsz = 0;
             uint64_t fat_sz = 0;
             memcpy(&ver, hit + 4, 2);
             memcpy(&hsz, hit + 6, 2);
             memcpy(&fat_sz, hit + 8, 8);
-            if (ver != 1 || hsz < 16 || fat_sz == 0 || foff + hsz + fat_sz > bin.size()) {
+            if (ver != 1 || hsz < 16 || hsz > bin.size() - foff ||
+                fat_sz == 0 || fat_sz > bin.size() - foff - hsz) {
                 pos = foff + 4;
                 continue;
             }
@@ -188,7 +225,7 @@ static void collect_ptx_from_app_dir(const std::string &app_dir, std::vector<Ptx
             const uint8_t *end = hit + hsz + fat_sz;
             uint32_t best_arch = 0;
             std::string best_ptx;
-            while (cur + 64 <= end) {
+            while (end - cur >= 64) {
                 uint16_t kind = 0;
                 uint32_t ehsz = 0, comp_sz = 0, sm_arch = 0;
                 uint64_t padded_sz = 0, flags = 0, uncomp_sz = 0;
@@ -199,7 +236,8 @@ static void collect_ptx_from_app_dir(const std::string &app_dir, std::vector<Ptx
                 memcpy(&sm_arch, cur + 28, 4);
                 memcpy(&flags, cur + 40, 8);
                 memcpy(&uncomp_sz, cur + 56, 8);
-                if (ehsz < 64 || cur + ehsz + padded_sz > end) break;
+                size_t remaining = end - cur;
+                if (ehsz < 64 || ehsz > remaining || padded_sz > remaining - ehsz) break;
                 if (kind == 1 && (best_ptx.empty() || sm_arch >= best_arch)) {
                     const uint8_t *payload = cur + ehsz;
                     std::string decoded;
@@ -235,6 +273,125 @@ static void collect_ptx_from_app_dir(const std::string &app_dir, std::vector<Ptx
             }
         }
     }
+    return complete;
+}
+
+// Bump this prefix whenever the extraction rules or the on-disk layout change.
+// Names are NUL-terminated, followed by fixed-width, native-endian stat fields.
+static std::string discovery_manifest(const std::vector<Dll> &dlls) {
+    std::string manifest = "BambuScan PTX v1\n";
+    for (const auto &dll : dlls) {
+        manifest.append(dll.name.c_str(), dll.name.size() + 1);
+        manifest.append((const char *)dll.stamp.data(), sizeof(dll.stamp));
+    }
+    manifest.push_back('\0');
+    return manifest;
+}
+
+// These bounds only limit caching. Larger installations still use fresh extraction.
+static constexpr size_t kMaxCacheBytes = 512 * 1024 * 1024;
+static constexpr size_t kMaxModuleBytes = 128 * 1024 * 1024;
+static constexpr size_t kMaxModules = 65536;
+
+static bool load_discovery_cache(const std::string &path, const std::string &manifest,
+                                 std::vector<PtxItem> &out) {
+    struct stat st;
+    if (lstat(path.c_str(), &st) || !S_ISREG(st.st_mode) || (size_t)st.st_size > kMaxCacheBytes ||
+        (size_t)st.st_size <= manifest.size() + CC_SHA256_DIGEST_LENGTH) return false;
+    const auto expected = file_stamp(st);
+    std::unique_ptr<FILE, decltype(&fclose)> f(fopen(path.c_str(), "rb"), fclose);
+    if (!f || fstat(fileno(f.get()), &st) || file_stamp(st) != expected) return false;
+
+    // Hash the whole snapshot, including record boundaries, names and inventory.
+    // Stream PTX directly into its final allocation.
+    size_t remaining = st.st_size - CC_SHA256_DIGEST_LENGTH;
+    CC_SHA256_CTX hash;
+    CC_SHA256_Init(&hash);
+    auto read = [&](void *data, size_t size) {
+        if (size > remaining || fread(data, 1, size, f.get()) != size) return false;
+        CC_SHA256_Update(&hash, data, (CC_LONG)size);
+        remaining -= size;
+        return true;
+    };
+    std::string stored(manifest.size(), '\0');
+    if (!read(stored.data(), stored.size()) || stored != manifest) return false;
+    auto read_field = [&](std::string &field, size_t limit) {
+        uint32_t size;
+        if (!read(&size, sizeof(size)) || !size || size > limit || size > remaining) return false;
+        field.resize(size);
+        return read(field.data(), size);
+    };
+    std::vector<PtxItem> items;
+    while (remaining) {
+        if (items.size() >= kMaxModules) return false;
+        auto &item = items.emplace_back();
+        if (!read_field(item.dll_name, NAME_MAX) || !read_field(item.mod_name, 64) ||
+            !read_field(item.ptx_text, kMaxModuleBytes)) return false;
+    }
+    uint8_t actual[CC_SHA256_DIGEST_LENGTH], digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(actual, &hash);
+    if (fread(digest, 1, sizeof(digest), f.get()) != sizeof(digest) ||
+        memcmp(actual, digest, sizeof(digest)) ||
+        fstat(fileno(f.get()), &st) || file_stamp(st) != expected) return false;
+    out.swap(items);
+    return true;
+}
+
+static void store_discovery_cache(const std::string &path, const std::string &manifest,
+                                  const std::vector<PtxItem> &items) {
+    if (items.empty() || items.size() > kMaxModules) return;
+    size_t size = manifest.size() + CC_SHA256_DIGEST_LENGTH;
+    for (const auto &item : items) {
+        size += 3 * sizeof(uint32_t) + item.dll_name.size() + item.mod_name.size() + item.ptx_text.size();
+        if (size > kMaxCacheBytes || item.ptx_text.size() > kMaxModuleBytes) return;
+    }
+    @autoreleasepool {
+        NSString *file = [NSString stringWithUTF8String:path.c_str()];
+        if (!file) return;
+        if (![NSFileManager.defaultManager createDirectoryAtPath:file.stringByDeletingLastPathComponent
+                                    withIntermediateDirectories:YES attributes:nil error:nil]) return;
+        NSMutableData *snapshot = [NSMutableData dataWithCapacity:size];
+        [snapshot appendBytes:manifest.data() length:manifest.size()];
+        for (const auto &item : items) {
+            for (const auto *field : {&item.dll_name, &item.mod_name, &item.ptx_text}) {
+                uint32_t length = (uint32_t)field->size();
+                [snapshot appendBytes:&length length:sizeof(length)];
+                [snapshot appendBytes:field->data() length:length];
+            }
+        }
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(snapshot.bytes, (CC_LONG)snapshot.length, digest);
+        [snapshot appendBytes:digest length:sizeof(digest)];
+        [snapshot writeToFile:file options:NSDataWritingAtomic error:nil];
+    }
+}
+
+static void collect_ptx_from_app_dir(const std::string &app_dir, std::vector<PtxItem> &out) {
+    const char *cache_dir = getenv("BAMBUSCAN_METAL_CACHE");
+    std::string path;
+    if (cache_dir && *cache_dir) path = std::string(cache_dir) + "/ptx-discovery.bin";
+
+    // Recheck the entire directory after reading, including DLLs without PTX.
+    // If the installation changed, discard the snapshot and retry from source.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::vector<Dll> dlls;
+        bool complete = list_dlls(app_dir, dlls);
+        auto manifest = discovery_manifest(dlls);
+        bool hit = complete && !path.empty() && attempt == 0 && load_discovery_cache(path, manifest, out);
+        bool read_all = hit || extract_ptx(app_dir, dlls, out);
+        std::vector<Dll> after;
+        bool verified = list_dlls(app_dir, after);
+        if (discovery_manifest(after) == manifest) {
+            if (complete && read_all && verified) {
+                if (!hit && !path.empty()) store_discovery_cache(path, manifest, out);
+                return;
+            }
+            // Preserve best-effort extraction for inaccessible DLLs, but never cache it.
+            if (attempt == 1) return;
+        }
+        out.clear();
+    }
+    fprintf(stderr, "Could not read a stable DLL inventory from %s\n", app_dir.c_str());
 }
 
 static int precompile_for_engine(const std::string &socket, std::vector<PtxItem> &items) {
@@ -249,7 +406,7 @@ static int precompile_for_engine(const std::string &socket, std::vector<PtxItem>
     std::atomic<size_t> next{0};
     std::atomic<bool> failed{false};
     auto prepare = [&] {
-        BsIpcClient client = {PTHREAD_MUTEX_INITIALIZER, -1, 0};
+        BsIpcClient client = {PTHREAD_MUTEX_INITIALIZER, -1, 0, 0};
         while (!failed.load()) {
             size_t index = next.fetch_add(1);
             if (index >= items.size()) break;
@@ -273,7 +430,7 @@ static int precompile_for_engine(const std::string &socket, std::vector<PtxItem>
     });
     if (failed.load()) return 2;
 
-    BsIpcClient client = {PTHREAD_MUTEX_INITIALIZER, -1, 0};
+    BsIpcClient client = {PTHREAD_MUTEX_INITIALIZER, -1, 0, 0};
     uint32_t status = BS_ERR_IO;
     int rc = bs_ipc_call(&client, BS_CMD_FINISH_PRECOMPILE, nullptr, 0,
                          &status, nullptr, nullptr, nullptr);

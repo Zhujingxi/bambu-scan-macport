@@ -21,6 +21,7 @@ typedef struct BsIpcClient {
     pthread_mutex_t lock;
     int             fd;
     uint64_t        next_req_id;
+    uint64_t        generation; /* Incremented on every connection, even a transparent retry. */
 } BsIpcClient;
 
 static inline void bs_ipc_default_sock_path(char *buf, size_t cap) {
@@ -181,6 +182,7 @@ static inline int bs_ipc_ensure_connected_env(BsIpcClient *c, const char *prefer
             int fd = bs_ipc_connect_socket(pref);
             if (fd >= 0) {
                 c->fd = fd;
+                ++c->generation;
                 return 0;
             }
         }
@@ -194,6 +196,7 @@ static inline int bs_ipc_ensure_connected_env(BsIpcClient *c, const char *prefer
     }
     if (fd < 0) return -1;
     c->fd = fd;
+    ++c->generation;
     return 0;
 }
 

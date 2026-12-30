@@ -37,4 +37,6 @@ flags=(-std=gnu11 -O2 -Wall -Wextra -pthread -I"$here/../../include" -I"$cuda")
         -Wl,-install_name,@rpath/cudart64_12.so -o cudart64_12.so
     clang "${flags[@]}" -Werror "$here/regression.c" -o regression
     ./regression "$@"
+    clang "${flags[@]}" -Werror "$here/fast_paths.c" -o fast_paths
+    ./fast_paths
 )

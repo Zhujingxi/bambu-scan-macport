@@ -314,11 +314,12 @@ static void bs_note_gpu_activity(BsMetalContext *ctx) {
 
 static id<MTLCommandBuffer> bs_take_stream_wait_locked(BsStream &stream) {
     id<MTLCommandBuffer> cb = stream.last_cmd_buf;
-    if (cb) {
-        stream.detached_wait_buf = cb;
-        stream.last_cmd_buf = nil;
-        stream.last_cmd_buf_tag = 0;
-    }
+    // Another client may already be waiting outside the lock on this queue.
+    // A second sync must cover that work before touching shared memory too.
+    if (!cb) return stream.detached_wait_buf;
+    stream.detached_wait_buf = cb;
+    stream.last_cmd_buf = nil;
+    stream.last_cmd_buf_tag = 0;
     return cb;
 }
 
@@ -1526,7 +1527,8 @@ extern "C" int bs_metal_handle_request_for_client(
             resp->simd_width = 32;
             resp->supports_metal3 = [ctx->device supportsFamily:MTLGPUFamilyMetal3] ? 1 : 0;
             snprintf(resp->device_name, sizeof(resp->device_name), "%s", ctx->device.name.UTF8String);
-            resp->gpu_core_count = bs_query_gpu_core_count();
+            static const uint32_t gpu_core_count = bs_query_gpu_core_count();
+            resp->gpu_core_count = gpu_core_count;
             *out_payload = (uint8_t *)resp;
             bs_make_resp_hdr(hdr, out_hdr, BS_OK, sizeof(BsInitResp));
             pthread_mutex_unlock(&ctx->lock);
@@ -1568,7 +1570,7 @@ extern "C" int bs_metal_handle_request_for_client(
             }
             const BsShmFreeReq *req = (const BsShmFreeReq *)payload;
             auto it = ctx->slabs.find(req->slab_id);
-            if (it == ctx->slabs.end()) {
+            if (it == ctx->slabs.end() || it->second.owner_client_id != client_id) {
                 bs_make_resp_hdr(hdr, out_hdr, BS_ERR_NOT_FOUND, 0);
                 pthread_mutex_unlock(&ctx->lock);
                 return 0;

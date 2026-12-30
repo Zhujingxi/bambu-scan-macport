@@ -50,7 +50,7 @@ static void expect_request(int fd, const BsMsgHeader *expected, size_t payload_s
 static void check_frame(BsMsgHeader expected) {
     int pair[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
-    BsIpcClient client = { PTHREAD_MUTEX_INITIALIZER, pair[0], 41 };
+    BsIpcClient client = { PTHREAD_MUTEX_INITIALIZER, pair[0], 41, 0 };
     BsMsgHeader reply = expected;
     reply.payload_size = 0;
     CHECK(write(pair[1], &reply, sizeof reply) == sizeof reply);
@@ -150,7 +150,7 @@ static void check_reconnect(void) {
     for (size_t i = 0; i < sizeof batch; ++i) batch[i] = (uint8_t)(i * 23);
     int pair[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
-    BsIpcClient client = { PTHREAD_MUTEX_INITIALIZER, pair[0], 41 };
+    BsIpcClient client = { PTHREAD_MUTEX_INITIALIZER, pair[0], 41, 0 };
     pthread_t server;
     CHECK(pthread_create(&server, NULL, serve_retry, NULL) == 0);
 
@@ -161,6 +161,7 @@ static void check_reconnect(void) {
     CHECK(bs_ipc_call(&client, header.cmd, &request, sizeof request,
                       &status, &body, &length, &received) == 0);
     CHECK(!write_steps && client.next_req_id == 42);
+    CHECK(client.generation == 1);
     CHECK(status == BS_OK && length == sizeof reply_body);
     CHECK(body && memcmp(body, &reply_body, length) == 0);
     free(body);
@@ -182,7 +183,7 @@ static void check_reconnect(void) {
 static void check_retry_limit(void) {
     int pair[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
-    BsIpcClient client = { PTHREAD_MUTEX_INITIALIZER, pair[0], 41 };
+    BsIpcClient client = { PTHREAD_MUTEX_INITIALIZER, pair[0], 41, 0 };
     uint32_t status, length;
     void *body;
     int received;

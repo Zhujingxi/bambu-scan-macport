@@ -86,7 +86,7 @@ static void live_mark_dirty(void *owner);
 static void live_array_written(void *array);
 static void live_surface_created(void *array, uint64_t surf);
 static void live_surface_destroyed(uint64_t surf);
-static void live_upload_dirty(int already_synced);
+static int live_upload_dirty(int already_synced, int unmap_count, void **unmapping);
 static volatile LONG g_live_count;
 
 static int unix_call(unsigned int op, void *args) {
@@ -244,7 +244,7 @@ int CUDARTAPI cudaDeviceReset(void) {
 int CUDARTAPI cudaDeviceSynchronize(void) {
     CudartStreamArgs a = {0, 0, 0};
     unix_call(CUDART_UNIX_DEVICE_SYNC, &a);
-    live_upload_dirty(1);
+    if (!a.cuda_err) live_upload_dirty(1, 0, NULL);
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
@@ -588,7 +588,7 @@ int CUDARTAPI cudaMemcpy(void *dst, const void *src, size_t count, int kind) {
     if (!dst || !src) return set_last_err(1);
     CudartMemcpyArgs a = { (uint64_t)(uintptr_t)dst, (uint64_t)(uintptr_t)src, (uint64_t)count, 0, kind, 0, 0, 0 };
     unix_call(CUDART_UNIX_MEMCPY, &a);
-    live_upload_dirty(0);
+    live_upload_dirty(0, 0, NULL);
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
@@ -605,7 +605,7 @@ int CUDARTAPI cudaMemcpy2D(void *dst, size_t dpitch, const void *src, size_t spi
     if (!dst || !src) return set_last_err(1);
     CudartMemcpy2DArgs a = { (uint64_t)(uintptr_t)dst, dpitch, (uint64_t)(uintptr_t)src, spitch, width, height, 0, kind, 0, 0, 0 };
     unix_call(CUDART_UNIX_MEMCPY_2D, &a);
-    live_upload_dirty(0);
+    live_upload_dirty(0, 0, NULL);
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
@@ -676,11 +676,16 @@ int CUDARTAPI cudaStreamDestroy(void *stream) {
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
-int CUDARTAPI cudaStreamSynchronize(void *stream) {
+static int sync_stream(void *stream, int unmap_count, void **unmapping) {
     CudartStreamArgs a = { (uint64_t)(uintptr_t)stream, 0, 0 };
-    unix_call(CUDART_UNIX_STREAM_SYNC, &a);
-    live_upload_dirty(0);
-    return a.cuda_err ? set_last_err(a.cuda_err) : 0;
+    int err = unix_call(CUDART_UNIX_STREAM_SYNC, &a);
+    if (!err) err = a.cuda_err;
+    if (!err) err = live_upload_dirty(0, unmap_count, unmapping);
+    return err ? set_last_err(err) : 0;
+}
+
+int CUDARTAPI cudaStreamSynchronize(void *stream) {
+    return sync_stream(stream, 0, NULL);
 }
 
 int CUDARTAPI cudaStreamWaitEvent(void *stream, void *event, unsigned int flags) {
@@ -723,7 +728,7 @@ int CUDARTAPI cudaEventSynchronize(void *event) {
     if (!event) return set_last_err(400);
     CudartEventArgs a = { (uint64_t)(uintptr_t)event, 0, 0, 0 };
     unix_call(CUDART_UNIX_EVENT_SYNC, &a);
-    live_upload_dirty(0);
+    live_upload_dirty(0, 0, NULL);
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
@@ -1161,7 +1166,7 @@ static void live_array_written(void *array) {
         }
     }
     ReleaseSRWLockShared(&g_live_lock);
-    live_upload_dirty(0);
+    live_upload_dirty(0, 0, NULL);
 }
 
 static void live_surface_created(void *array, uint64_t surf) {
@@ -1191,9 +1196,9 @@ static void live_surface_destroyed(uint64_t surf) {
     ReleaseSRWLockExclusive(&g_live_lock);
 }
 
-static void live_upload_dirty(int already_synced) {
-    if (!g_live_dirty) return;
-    if (!InterlockedExchange(&g_live_dirty, 0)) return;
+static int live_upload_dirty(int already_synced, int unmap_count, void **unmapping) {
+    if (!g_live_dirty) return 0;
+    if (!InterlockedExchange(&g_live_dirty, 0)) return 0;
     void *ctx = ensure_gl_core() ? g_gl.wglGetCurrentContext() : NULL;
     GraphicsRes *todo[MAX_LIVE_IMAGES];
     int n = 0, left = 0, stuck = 0;
@@ -1211,13 +1216,26 @@ static void live_upload_dirty(int already_synced) {
     ReleaseSRWLockShared(&g_live_lock);
     if (left) InterlockedExchange(&g_live_dirty, 1);
     if (stuck) live_trace_no_context();
-    if (!n) return;
+    if (!n) return 0;
     /* Images are only unmapped or unregistered on this thread, so the pointers stay valid without the lock */
     if (!already_synced) {
         CudartStreamArgs a = {0, 0, 0};
-        unix_call(CUDART_UNIX_DEVICE_SYNC, &a);  /* the kernel that wrote the image may still be queued */
+        /* The writer may still be queued on another stream. Leave the
+         * image dirty for a later attempt if that wait fails. */
+        int err = unix_call(CUDART_UNIX_DEVICE_SYNC, &a);
+        if (err || a.cuda_err) {
+            for (int i = 0; i < n; ++i) live_mark_dirty(todo[i]);
+            return err ? err : a.cuda_err;
+        }
     }
-    for (int i = 0; i < n; ++i) gl_upload_image(todo[i]);
+    /* Unmap uploads writable images after removing them from the live set,
+     * including CPU writes that never touched a watched surface. */
+    for (int i = 0; i < n; ++i) {
+        int j = 0;
+        while (j < unmap_count && unmapping[j] != todo[i]) ++j;
+        if (j == unmap_count) gl_upload_image(todo[i]);
+    }
+    return 0;
 }
 
 int CUDARTAPI cudaGraphicsGLRegisterImage(void **resource, unsigned int image, unsigned int target, unsigned int flags) {
@@ -1362,13 +1380,15 @@ int CUDARTAPI cudaGraphicsMapResources(int count, void **resources, void *stream
 
 int CUDARTAPI cudaGraphicsUnmapResources(int count, void **resources, void *stream) {
     if (count < 0 || (count > 0 && !resources)) return set_last_err(1);
-    int err = cudaStreamSynchronize(stream);
+    for (int i = 0; i < count; ++i) {
+        if (!resources[i]) return set_last_err(400);
+    }
+    int err = sync_stream(stream, count, resources);
     if (err != 0) return err;
 
     int has_gl = (ensure_gl_core() && g_gl.wglGetCurrentContext() != NULL);
     for (int i = 0; i < count; ++i) {
         GraphicsRes *gr = (GraphicsRes *)resources[i];
-        if (!gr) return set_last_err(400);
         if (!gr->is_buffer) live_remove(gr);
         if (!(gr->reg_flags & 1u /* ReadOnly */) && has_gl && gr->gl_id != 0) {
             if (!gr->is_buffer && gr->array_cpu_ptr) {

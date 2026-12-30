@@ -6,6 +6,7 @@ from bisect import bisect_right
 from collections import Counter
 import csv
 from dataclasses import dataclass, fields
+from itertools import accumulate
 import math
 import os
 import stat
@@ -204,12 +205,15 @@ class Timeline:
         self.origin_ns = Counter()
 
     def add(self, row):
-        end, duration, units, kind, status = row
+        end, _, _, kind, _ = row
         if kind == START:
             self.first = min(self.first or end, end)
         self.last = max(self.last or end, end)
-        if kind in (START, END):
-            return
+        if kind not in (START, END):
+            self._add_call(row)
+
+    def _add_call(self, row, locks=None, sync=None):
+        end, duration, units, kind, status = row
         left, right = self.edges[0], self.edges[-1]
         if end < left or end-duration >= right:
             return
@@ -223,6 +227,12 @@ class Timeline:
                 self.calls[kind].append(duration)
         start, stop = max(left, end-duration), min(end, right)
         if start < stop:
+            if kind == LOCK and locks is not None:
+                locks.add(start, stop)
+                origin = LOCK_ORIGINS[min(units, len(LOCK_ORIGINS)-1)]
+                self.origin_ns[origin] += stop-start
+            elif kind in WAITS and sync is not None:
+                sync.add(start, stop)
             i = bisect_right(self.edges, start)-1
             while start < stop:
                 boundary = min(stop, self.edges[i+1])
@@ -231,39 +241,7 @@ class Timeline:
                 start = boundary
 
     def ingest(self, paths):
-        # A splash process can close before the main process starts scanning.
-        # Never bridge gaps by combining the first and last stamps of different files.
-        for path in paths:
-            # Only compare the mutex and RPCs inside the same process.
-            locks, sync = Intervals(), Intervals()
-            begin = None
-            last = None
-            for row in records(path, allow_full=True):
-                if begin is None:
-                    begin = row[0]
-                if row[3] == FULL:
-                    self.truncated = self.pending = True
-                    break
-                last = row
-                self.add(row)
-                end, duration, origin, kind, _ = row
-                if kind == LOCK or kind in WAITS:
-                    start, stop = max(self.edges[0], end-duration), min(end, self.edges[-1])
-                    if kind == LOCK and start < stop:
-                        locks.add(start, stop)
-                        index = origin if origin < len(LOCK_ORIGINS) else len(LOCK_ORIGINS)-1
-                        self.origin_ns[LOCK_ORIGINS[index]] += stop-start
-                    elif kind in WAITS:
-                        sync.add(start, stop)
-            self.lock_ns += locks.duration()
-            self.overlap_ns += locks.intersection(sync)
-            if last is None or begin > self.edges[-1] or last[0] < self.edges[0]:
-                continue
-            self.sources += 1
-            if last[3] != END:
-                self.pending = True
-            if begin <= self.window.start_ns and last[0] >= self.window.end_ns:
-                self.covers_window = True
+        ingest_timelines([self], paths)
 
     def total(self, field):
         return sum(getattr(b, field) for b in self.bins)
@@ -276,6 +254,58 @@ class Timeline:
             writer.writerow(names)
             for b in self.bins:
                 writer.writerow([getattr(b, key) for key in names])
+
+
+def ingest_timelines(timelines, paths):
+    """Stream each process once, routing calls by the full span of each timeline."""
+    ordered = sorted(timelines, key=lambda data: data.edges[0])
+    if not ordered:
+        return
+    lefts = [data.edges[0] for data in ordered]
+    # Right edges need not be sorted when one scan contains another.
+    rights = list(accumulate((data.edges[-1] for data in ordered), max))
+    for path in paths:
+        targets = [(data, Intervals(), Intervals()) for data in ordered]
+        rows = records(path, allow_full=True)
+        last = next(rows)  # records validates the mandatory START header.
+        begin = last[0]
+        truncated = False
+        for row in rows:
+            end, duration, _, kind, _ = row
+            if kind == FULL:
+                truncated = True
+                break
+            last = row
+            if kind in (START, END):
+                continue
+            if len(targets) == 1:
+                data, locks, sync = targets[0]
+                data._add_call(row, locks, sync)
+                continue
+            # Count completions at the left edge, exclude starts at the right.
+            # Later completions can still span earlier windows.
+            stop = bisect_right(lefts, end)
+            start = bisect_right(rights, end-duration, 0, stop)
+            for i in range(start, stop):
+                data, locks, sync = targets[i]
+                data._add_call(row, locks, sync)
+
+        # A splash process and a later scan cannot jointly cover a window.
+        # Compare lock and sync intervals only within their own process.
+        for data, locks, sync in targets:
+            data.first = min(data.first or begin, begin)
+            data.last = max(data.last or last[0], last[0])
+            if truncated:
+                data.truncated = data.pending = True
+            data.lock_ns += locks.duration()
+            data.overlap_ns += locks.intersection(sync)
+            if begin > data.edges[-1] or last[0] < data.edges[0]:
+                continue
+            data.sources += 1
+            if last[3] != END:
+                data.pending = True
+            if begin <= data.window.start_ns and last[0] >= data.window.end_ns:
+                data.covers_window = True
 
 
 def p95(values):
