@@ -7,6 +7,7 @@
 #include <string.h>
 #include <math.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -598,8 +599,8 @@ struct StressCtx {
     uint32_t iters = 0;
     int reps = 20;
     bool stream_sync = false;          // S uses cudaStreamSynchronize(s1) instead of cudaDeviceSynchronize
-    volatile LONG s_done = 0;
-    volatile LONG failed = 0;
+    std::atomic<bool> s_done{false};
+    std::atomic<bool> failed{false};
     std::vector<double> m_lat, r_lat;  // ms
     double s_total_ms = 0;
 };
@@ -625,10 +626,13 @@ static DWORD WINAPI stress_s_thread(LPVOID p) {
     for (int i = 0; i < c->reps && !c->failed; ++i) {
         int e = stress_launch_spin(c->out_s, c->iters, c->s1);
         if (e == 0) e = c->stream_sync ? cudaStreamSynchronize(c->s1) : cudaDeviceSynchronize();
-        if (e != 0 || !stress_check_sentinel(c->out_s, "S")) { fprintf(stderr, "lock-stress: S failed (%d)\n", e); InterlockedExchange(&c->failed, 1); }
+        if (e != 0 || !stress_check_sentinel(c->out_s, "S")) {
+            fprintf(stderr, "lock-stress: S failed (%d)\n", e);
+            c->failed = true;
+        }
     }
     c->s_total_ms = ls_ms_since(t0);
-    InterlockedExchange(&c->s_done, 1);
+    c->s_done = true;
     return 0;
 }
 
@@ -640,7 +644,10 @@ static DWORD WINAPI stress_m_thread(LPVOID p) {
         QueryPerformanceCounter(&t0);
         int e = cudaMemGetInfo(&f, &t);
         double ms = ls_ms_since(t0);
-        if (e != 0) { InterlockedExchange(&c->failed, 1); break; }
+        if (e != 0) {
+            c->failed = true;
+            break;
+        }
         c->m_lat.push_back(ms);
         Sleep(10);
     }
@@ -655,7 +662,10 @@ static DWORD WINAPI stress_r_thread(LPVOID p) {
         int e = stress_launch_spin(c->out_r, 1, c->s2);
         if (e == 0) e = cudaStreamSynchronize(c->s2);
         double ms = ls_ms_since(t0);
-        if (e != 0 || !stress_check_sentinel(c->out_r, "R")) { InterlockedExchange(&c->failed, 1); break; }
+        if (e != 0 || !stress_check_sentinel(c->out_r, "R")) {
+            c->failed = true;
+            break;
+        }
         c->r_lat.push_back(ms);
         Sleep(16);
     }
@@ -735,16 +745,31 @@ static int run_lock_stress(int argc, char **argv) {
 
     bool ok = true;
     for (int test = 1; test <= 2; ++test) {
-        c.s_done = 0; c.failed = 0; c.m_lat.clear(); c.r_lat.clear();
+        c.s_done = false;
+        c.failed = false;
+        c.m_lat.clear();
+        c.r_lat.clear();
         c.stream_sync = test == 2;
-        HANDLE th[3];
-        int n = 0;
-        th[n++] = CreateThread(nullptr, 0, stress_s_thread, &c, 0, nullptr);
-        Sleep(20);  // let S enter its first sync
-        th[n++] = CreateThread(nullptr, 0, stress_m_thread, &c, 0, nullptr);
-        if (test == 2) th[n++] = CreateThread(nullptr, 0, stress_r_thread, &c, 0, nullptr);
-        WaitForMultipleObjects(n, th, TRUE, INFINITE);
-        for (int i = 0; i < n; ++i) CloseHandle(th[i]);
+        const LPTHREAD_START_ROUTINE workers[] = {stress_s_thread, stress_m_thread, stress_r_thread};
+        HANDLE threads[3];
+        int started = 0;
+        const int count = test == 1 ? 2 : 3;
+        for (; started < count; ++started) {
+            if (started == 1) Sleep(20);  // let S enter its first sync
+            threads[started] = CreateThread(nullptr, 0, workers[started], &c, 0, nullptr);
+            if (!threads[started]) {
+                fprintf(stderr, "lock-stress: CreateThread failed (%lu)\n", GetLastError());
+                c.failed = true;
+                break;
+            }
+        }
+        for (int i = 0; i < started; ++i) {
+            if (WaitForSingleObject(threads[i], INFINITE) != WAIT_OBJECT_0) {
+                fprintf(stderr, "lock-stress: thread wait failed (%lu)\n", GetLastError());
+                ExitProcess(1);  // Workers may still be using the stack-owned context.
+            }
+            CloseHandle(threads[i]);
+        }
         if (c.failed) { fprintf(stderr, "lock-stress: T%d failed\n", test); return 1; }
         if (test == 1) {
             ok &= stress_report("T1", c.m_lat, c, expect_max_ms, expect_max_spins);
