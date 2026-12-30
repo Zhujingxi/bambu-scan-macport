@@ -1,7 +1,7 @@
 import Foundation
 
 /// Centralizes all mutable and bundled filesystem paths for Bambu Scan.
-/// All user/runtime mutable state is strictly confined to `~/Library/Application Support/BambuScan/`.
+/// Runtime state lives under `BambuScan/`. Manual project backups live alongside it to survive resets.
 struct AppPaths: Sendable {
     static let shared = AppPaths()
 

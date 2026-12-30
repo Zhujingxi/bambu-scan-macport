@@ -95,6 +95,7 @@ swiftc -O \
   -framework CryptoKit \
   -framework CoreLocation \
   -framework CoreWLAN \
+  -framework IOKit \
   -Xlinker -ObjC \
   -o "$BIN_DIR/BambuScanLauncher" \
   "$ROOT/macos-app/"*.swift \

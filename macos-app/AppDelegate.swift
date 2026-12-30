@@ -6,6 +6,9 @@ import Foundation
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var setupWindowController: InstallerSetupWindowController?
     private var statusItem: NSStatusItem?
+    private var scannerWindow: ScannerWindow?
+    private let projectBackup = ProjectBackupController()
+    private var wineSessionStart: Date?
     private var appLocationMenuItem: NSMenuItem?
     private var statusLocationMenuItem: NSMenuItem?
     private enum ShutdownState { case idle, quitting, resetting, finished }
@@ -67,6 +70,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .finished: return .terminateNow
         case .quitting: return .terminateLater
         case .idle: break
+        }
+        // Wine can exit during a copy. Finish publishing or cleaning up before quitting.
+        if projectBackup.isBusy {
+            projectBackup.onFinish = { [weak self] in self?.terminateFromRunLoop() }
+            return .terminateCancel
         }
         // Shutting down waits for Bambu Scan to log out of the scanner (up to several seconds), so keep the main thread free.
         shutdownState = .quitting
@@ -189,6 +197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
             do {
+                let sessionStart = Date()
                 try WineManager.shared.launchBambuScan(initialURL: initialURL) { exitCode in
                     DispatchQueue.main.async {
                         self.wineLaunched = false
@@ -211,6 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 DispatchQueue.main.async {
                     guard self.shutdownState == .idle, WineManager.shared.runningWinePID != nil else { return }
+                    self.wineSessionStart = sessionStart
                     self.wineLaunched = true
                     if !self.pendingCallbackURLs.isEmpty {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
@@ -256,6 +266,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let appMenu = NSMenu(title: "Bambu Scan (macport)")
         appMenu.delegate = self
+        addScannerActions(to: appMenu)
         appMenu.addItem(withTitle: "Open Shared Exports Folder (D:\\)", action: #selector(openSharedExportsFolder), keyEquivalent: "d")
         appMenu.addItem(withTitle: "Open Logs Folder", action: #selector(openLogsFolder), keyEquivalent: "l")
         appMenu.addItem(NSMenuItem.separator())
@@ -281,6 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let menu = NSMenu()
         menu.delegate = self
+        addScannerActions(to: menu)
         menu.addItem(withTitle: "Open Shared Exports Folder (D:\\)", action: #selector(openSharedExportsFolder), keyEquivalent: "")
         menu.addItem(withTitle: "Open Logs Folder", action: #selector(openLogsFolder), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
@@ -294,6 +306,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "Quit Bambu Scan (macport)", action: #selector(quitBambuScan), keyEquivalent: "")
         item.menu = menu
         statusItem = item
+    }
+
+    private func addScannerActions(to menu: NSMenu) {
+        menu.addItem(withTitle: "Scanner Diagnostics…", action: #selector(showScannerDiagnostics), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Back Up Project…", action: #selector(backUpProject), keyEquivalent: "")
+        menu.addItem(withTitle: "Restore Project Copy…", action: #selector(restoreProject), keyEquivalent: "")
+    }
+
+    @objc private func showScannerDiagnostics() {
+        if scannerWindow == nil {
+            scannerWindow = ScannerWindow { [weak self] in
+                guard self?.wineLaunched == true else { return nil }
+                return self?.wineSessionStart
+            }
+        }
+        scannerWindow?.present()
+    }
+
+    @objc private func backUpProject() {
+        guard shutdownState == .idle else { return }
+        projectBackup.backUp()
+    }
+
+    @objc private func restoreProject() {
+        guard shutdownState == .idle else { return }
+        projectBackup.restore()
     }
 
     private func locationMenuTitle() -> String {
@@ -354,6 +393,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard shutdownState == .idle else { return }
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
+        if projectBackup.isBusy {
+            alert.messageText = "A project copy is in progress"
+            alert.informativeText = "Wait for the copy to finish before resetting app data."
+            alert.runModal()
+            return
+        }
         // Setup extracts directly into the prefix on a separate worker.
         if setupWindowController?.isBusy == true || setupWindowController?.window?.attachedSheet != nil {
             alert.messageText = "Finish the current setup step before resetting Bambu Scan."
