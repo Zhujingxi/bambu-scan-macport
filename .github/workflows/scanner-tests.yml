@@ -1,0 +1,56 @@
+name: Scanner tests
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/scanner-tests.yml'
+      - 'macos-app/**'
+      - 'include/**'
+      - 'native/wlan-runtime/**'
+      - 'wine-dlls/cudart64_12/**'
+      - 'tools/scan_profile/**'
+      - 'tests/*.swift'
+      - 'tests/scan_profile/**'
+      - 'tests/cudart_*/**'
+      - 'scripts/build_*.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compile the launcher and check its CLI
+        run: |
+          make -C native/wlan-runtime
+          swiftc -target arm64-apple-macosx14.0 -lz -framework AppKit -framework UniformTypeIdentifiers \
+            -framework Metal -framework CryptoKit -framework CoreLocation -framework CoreWLAN \
+            -framework IOKit -Xlinker -ObjC macos-app/*.swift native/wlan-runtime/libbs_wlan.a \
+            -o "$RUNNER_TEMP/BambuScanLauncher"
+          "$RUNNER_TEMP/BambuScanLauncher" --help
+
+      - name: Test scanner diagnostics, scan reports and project copies
+        run: |
+          swiftc macos-app/ScannerDiagnostics.swift tests/scanner_diagnostics_test.swift -o "$RUNNER_TEMP/diagnostics"
+          "$RUNNER_TEMP/diagnostics"
+          swiftc -O macos-app/ScanMetrics.swift macos-app/ScanQualityReport.swift tests/scan_quality.swift -o "$RUNNER_TEMP/quality"
+          "$RUNNER_TEMP/quality"
+          swiftc macos-app/ProjectBackup.swift tests/project_backup_test.swift -o "$RUNNER_TEMP/backup"
+          "$RUNNER_TEMP/backup"
+
+      - name: Test the CUDA bridge and IPC
+        run: |
+          tests/cudart_offline/run.sh
+          tests/cudart_copy/run.sh --sanitize
+          tests/cudart_copy/run.sh --bench
+
+      - name: Build and test the optional profiler
+        run: |
+          python3 -B tools/scan_profile/build_bridge.py "$RUNNER_TEMP/cudart64_12.so"
+          python3 -B -m unittest discover -s tests/scan_profile

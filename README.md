@@ -63,6 +63,18 @@ Undo it with `rm "$HOME/Library/Application Support/BambuScan/WinePrefix/dosdevi
 
 Normally you just open **Bambu Scan (macport)** from `/Applications`. Once `Bambu Scan.exe` launches, the wrapper runs as a menu bar accessory so there is no duplicate Dock icon. The menu bar icon opens the exports folder, logs folder, Wi-Fi Location status, shader cache reset, and app data reset.
 
+### Check a connection or review a scan
+
+Open **Scanner Diagnostics…** from the menu bar and click **Refresh** after reconnecting or pausing a scan. It reads USB link speed from macOS and checks the current Wine session for the S1 handshake and Wi-Fi discovery errors. It leaves the USB interface available to Bambu Scan.
+
+**Export Scan CSV…** saves one row per second of the latest blue laser scan. The report shows reconstruction input frames, marker coverage and failure messages. A value of `-1` means tracking evidence is unavailable. An infrared scan shows the latest successful match index separately, starting at zero. If the laser report is historical, its CSV covers that older scan.
+
+### Back up and restore a project
+
+1. Pause scanning, save the project and wait for saving to finish. Choose **Back Up Project…** and select the folder containing `project.bspr` and `project.json`. Allow space for the whole folder plus 5 GB. Unfinished projects may fail to reopen.
+2. Backups live under `~/Library/Application Support/S1ScanBackups/` and survive **Reset / Remove App Data**. Each backup gets its own timestamped directory.
+3. Choose **Restore Project Copy…** and select the project folder inside a backup. In Bambu Scan, use **File → Open Project** to open the new `D:\S1-Work-<UUID>\project.bspr`. Each restore creates a separate working copy in SharedExports, which reset removes.
+
 ### Check that everything works
 
 ```bash
@@ -138,6 +150,26 @@ python3 tests/launcher_test.py "./dist/Bambu Scan (macport).app/Contents/MacOS/B
 
 The DMG audit (`verify_clean_dist.sh`), `--headless-smoke`, launcher regression suite (`tests/launcher_test.py`), and USB probe have been verified on an Apple M5 Max running macOS 26.6.2 with Wine 11.0. Pushing a Git tag builds, audits, and publishes the arm64 `.dmg` to GitHub Releases via [`.github/workflows/build-installer.yml`](.github/workflows/build-installer.yml).
 
+### Scanner tests and profiling
+
+Run the offline bridge tests on a Mac with Rosetta. Copy timings use synthetic buffers and simulated synchronization. The [scanner test workflow](.github/workflows/scanner-tests.yml) also builds the launcher and runs the Swift tests.
+
+```bash
+tests/cudart_offline/run.sh --timing
+tests/cudart_copy/run.sh --sanitize
+tests/cudart_copy/run.sh --bench
+python3 -B -m unittest discover -s tests/scan_profile
+```
+
+To create an HTML timeline from existing laser logs, run `python3 -B tools/scan_profile/live_profile.py --recent`. For bridge timings, quit Bambu Scan and build a separate developer app in `dist/profile/` with the prerequisites above.
+
+```bash
+BAMBUSCAN_PROFILE=1 ./scripts/build_dmg.sh
+python3 -B tools/scan_profile/live_profile.py --start
+```
+
+Scan manually, pause for a preview, then quit the app to finish the report. Keep the terminal open throughout. The profiler writes numeric traces, reports, CSV files and timelines under `build/scan_profile/`. Each process can write up to 128 MiB of trace data. Timing instrumentation adds overhead.
+
 ## What this repo does
 
 Bambu Scan doesn't work on macOS under plain Wine. This repo fixes each problem:
@@ -162,6 +194,8 @@ The packaged Wine runtime applies [`tools/fix_wine_directory_sharing.py`](tools/
 See the [offline functional test results](docs/OFFLINE_TEST_RESULTS.md) and the [hardware test checklist](docs/HARDWARE_TEST_CHECKLIST.md).
 
 ## License
+
+Thanks to **TommyZihao and contributors** for [Bambu-Scan-for-Mac v1.2.0](https://github.com/TommyZihao/Bambu-Scan-for-Mac/tree/8a5bafe54e9989118a20f16d1613ff49a65a178f). This port adapts their scanner diagnostics, scan quality reports, project backup and recovery, profiler, narrow-row copy optimization and offline tests. The app includes their [MIT license and copyright notice](packaging/S1_HELPER_NOTICE.txt).
 
 This wrapper's own code is under the [MIT License](LICENSE). It contains no Bambu Lab code or assets: the Windows app, its DLLs, and models are imported from the user's own copy of the official installer and stay under Bambu Lab's terms. "Bambu Lab" and "Bambu Scan" are trademarks of their owner and are used here only to name the software this wrapper runs.
 
