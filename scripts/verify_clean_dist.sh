@@ -52,6 +52,8 @@ audit_app_bundle() {
 
   [[ -d "$bundle/Contents/MacOS" ]] || fail "$label missing Contents/MacOS"
   [[ -f "$bundle/Contents/Info.plist" ]] || fail "$label missing Contents/Info.plist"
+  cmp -s "$ROOT/packaging/S1_HELPER_NOTICE.txt" "$bundle/Contents/Resources/S1_HELPER_NOTICE.txt" ||
+    fail "$label has a missing or incorrect S1 helper license notice"
   local wine_dir="$bundle/Contents/Resources/wine"
   local legacy_mesa="$wine_dir/mesa-zink"
   [[ ! -e "$legacy_mesa" && ! -L "$legacy_mesa" ]] || fail "$label contains the legacy Mesa shader replacements"

@@ -847,6 +847,35 @@ static int unix_memcpy(void *args) {
     return 0;
 }
 
+/* Adapted from Bambu-Scan-for-Mac v1.2.0 by TommyZihao and contributors.
+ * See packaging/S1_HELPER_NOTICE.txt.
+ * Check translated CPU ranges because different handles can alias. Overlap
+ * requires the original top-to-bottom order even when both pitches are dense. */
+static inline size_t contiguous_2d_bytes(uintptr_t dst, uint64_t dpitch,
+                                         uintptr_t src, uint64_t spitch,
+                                         uint64_t width, uint64_t rows) {
+    if (width > 512) return 0;
+    if (!dst || !src || !width || rows < 2 || dpitch != width || spitch != width ||
+        rows > SIZE_MAX / width) return 0;
+    size_t bytes = (size_t)(width * rows);
+    if (bytes > UINTPTR_MAX - dst || bytes > UINTPTR_MAX - src) return 0;
+    uintptr_t distance = dst > src ? dst - src : src - dst;
+    return distance >= bytes ? bytes : 0;
+}
+
+static inline void copy_2d_rows(uint8_t *dst, uint64_t dpitch,
+                                const uint8_t *src, uint64_t spitch,
+                                uint64_t width, uint64_t rows) {
+    size_t bytes = contiguous_2d_bytes((uintptr_t)dst, dpitch, (uintptr_t)src, spitch, width, rows);
+    if (bytes) {
+        memmove(dst, src, bytes);
+        return;
+    }
+    for (uint64_t r = 0; r < rows; ++r) {
+        memmove(dst + r * dpitch, src + r * spitch, (size_t)width);
+    }
+}
+
 static int unix_memcpy_2d(void *args) {
     CudartMemcpy2DArgs *a = (CudartMemcpy2DArgs *)args;
     pthread_mutex_lock(&g_lock);
@@ -854,9 +883,7 @@ static int unix_memcpy_2d(void *args) {
     if (err == BS_CUDA_SUCCESS && a->width_bytes > 0 && a->height > 0) {
         uint8_t *d = (uint8_t *)(uintptr_t)ptr_to_cpu_ptr(a->dst, NULL);
         const uint8_t *s = (const uint8_t *)(uintptr_t)ptr_to_cpu_ptr(a->src, NULL);
-        for (uint64_t r = 0; r < a->height; ++r) {
-            memmove(d + r * a->dpitch, s + r * a->spitch, (size_t)a->width_bytes);
-        }
+        copy_2d_rows(d, a->dpitch, s, a->spitch, a->width_bytes, a->height);
     }
     a->cuda_err = err;
     pthread_mutex_unlock(&g_lock);
@@ -1715,9 +1742,7 @@ static int unix_memcpy_2d_array(void *args) {
     const uint8_t *scpu = (const uint8_t *)(uintptr_t)ptr_to_cpu_ptr(a->src_ptr, NULL);
     uint64_t base_off = a->h_offset * ar->pitch + a->w_offset;
     uint8_t *dcpu = (uint8_t *)(uintptr_t)ar->cpu_ptr + base_off;
-    for (uint64_t r = 0; r < rows; ++r) {
-        memmove(dcpu + r * ar->pitch, scpu + r * a->spitch, (size_t)row_sz);
-    }
+    copy_2d_rows(dcpu, ar->pitch, scpu, a->spitch, row_sz, rows);
     a->cuda_err = BS_CUDA_SUCCESS;
     pthread_mutex_unlock(&g_lock);
     return 0;
