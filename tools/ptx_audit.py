@@ -26,6 +26,7 @@ import subprocess
 import sys
 import zlib
 from collections import Counter, defaultdict
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -72,12 +73,45 @@ AUXILIARY_DLLS = [
 VENDOR_THIRD_PARTY_DLLS = {"nvinfer_10.dll"}
 
 
+@lru_cache(maxsize=1)
+def _lz4_decoder():
+    """Load the macOS raw-block decoder once, if available."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+        decode = ctypes.CDLL("/usr/lib/libcompression.dylib").compression_decode_buffer
+    except (ImportError, OSError, AttributeError):
+        return None
+    decode.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
+                       ctypes.c_void_p, ctypes.c_int)
+    decode.restype = ctypes.c_size_t
+
+    def decompress(src, size):
+        # compression_decode_buffer reports a full destination even on truncation.
+        out = ctypes.create_string_buffer(size + 1)
+        written = decode(out, len(out), src, len(src), None, 0x101)  # COMPRESSION_LZ4_RAW
+        if written == 0:
+            raise ValueError("Invalid LZ4 raw block")
+        if written != size:
+            raise ValueError(f"LZ4 decompressed size mismatch: expected {size}")
+        return out[:size]
+
+    return decompress
+
+
 def lz4_decompress_raw_block(src: bytes, expected_size: int = 0) -> bytes:
-    """Pure-Python LZ4 raw block decompressor (handles overlapping matches)."""
+    """Avoid preallocating from an unknown or implausible fatbin header."""
+    if 0 < expected_size < 128 << 20 and expected_size <= 255 * len(src):
+        decode = _lz4_decoder()
+        if decode is not None:
+            return decode(src, expected_size)
+    return _lz4_decompress_python(src, expected_size)
+
+
+def _lz4_decompress_python(src: bytes, expected_size: int) -> bytes:
+    """Portable raw block decompressor (handles overlapping matches)."""
     out = bytearray()
-    if expected_size > 0:
-        # Pre-check only; bytearray grows dynamically
-        pass
     i = 0
     n = len(src)
     while i < n:
@@ -93,6 +127,8 @@ def lz4_decompress_raw_block(src: bytes, expected_size: int = 0) -> bytes:
                     break
         if i + lit_len > n:
             raise ValueError(f"LZ4 literal length {lit_len} exceeds input at {i}/{n}")
+        if expected_size > 0 and len(out) + lit_len > expected_size:
+            raise ValueError(f"LZ4 decompressed size mismatch: expected {expected_size}")
         out.extend(src[i : i + lit_len])
         i += lit_len
         if i >= n:
@@ -111,6 +147,10 @@ def lz4_decompress_raw_block(src: bytes, expected_size: int = 0) -> bytes:
                 match_len += b
                 if b != 255:
                     break
+            else:
+                raise ValueError("LZ4 truncated match length")
+        if expected_size > 0 and len(out) + match_len > expected_size:
+            raise ValueError(f"LZ4 decompressed size mismatch: expected {expected_size}")
         if offset >= match_len:
             start = len(out) - offset
             out.extend(out[start : start + match_len])
@@ -134,7 +174,9 @@ def decompress_ptx_payload(
 ) -> tuple[str, str]:
     """Decompress fatbin entry payload and validate UTF-8 PTX text."""
     if flags & FLAG_LZ4:
-        c_slice = raw[:compressed_size] if 0 < compressed_size <= len(raw) else raw
+        if not 0 <= compressed_size <= len(raw):
+            raise ValueError("LZ4 compressed size exceeds payload")
+        c_slice = raw[:compressed_size] if compressed_size else raw
         if c_slice.startswith(LZ4_FRAME_MAGIC):
             proc = subprocess.run(
                 [lz4_bin, "-d", "-q"],

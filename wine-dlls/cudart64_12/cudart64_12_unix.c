@@ -13,7 +13,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 /* Standard CUDA error codes */
 enum {
@@ -39,6 +43,8 @@ enum {
 };
 
 #define DEFAULT_ARENA_SLAB_BYTES (4ull * 1024ull * 1024ull)
+#define MAX_CACHED_SLAB_BYTES    (16ull * 1024ull * 1024ull)
+#define CPU_FILL_MAX_BYTES       4096u
 #define ALLOC_ALIGN              256ull
 #define BATCH_MAX_OPS            64u
 #define BATCH_MAX_BYTES          (128u * 1024u)
@@ -50,6 +56,7 @@ typedef struct FreeRange {
 
 typedef struct SlabInfo {
     uint64_t   slab_id;
+    uint64_t   generation;
     uint64_t   gpu_va;
     uint64_t   size_bytes;
     uint8_t   *cpu_base;
@@ -63,6 +70,7 @@ typedef struct AllocRec {
     uint64_t cpu_ptr;
     uint64_t gpu_va;
     uint64_t size_bytes;
+    uint64_t requested_bytes;
     size_t   slab_idx;
     uint64_t off;
 } AllocRec;
@@ -85,6 +93,8 @@ typedef struct KernelRec {
     uint32_t     compile_ok;
     ParamLayout *params;
     uint32_t     param_count;
+    CudartFuncAttrsArgs attrs;
+    uint64_t     attrs_generation;
 } KernelRec;
 
 typedef struct VarRec {
@@ -121,12 +131,16 @@ static pthread_mutex_t g_default_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t *g_active_lock = &g_default_lock;
 #define g_lock (*g_active_lock)
 
-static BsIpcClient g_ipc = { PTHREAD_MUTEX_INITIALIZER, -1, 0 };
+static BsIpcClient g_ipc = { PTHREAD_MUTEX_INITIALIZER, -1, 0, 0 };
 static int g_initialized = 0;
 static BsInitResp g_init_resp;
 
 static SlabInfo *g_slabs = NULL;
 static size_t g_slab_count = 0, g_slab_cap = 0;
+
+/* One idle dedicated slab per client. Its index survives g_slabs reallocations. */
+static size_t g_cached_slab = SIZE_MAX;
+static time_t g_cached_at;
 
 static AllocRec *g_allocs = NULL;
 static size_t g_alloc_count = 0, g_alloc_cap = 0;
@@ -143,6 +157,20 @@ static size_t g_var_count = 0, g_var_cap = 0;
 
 static StreamBatch *g_batches = NULL;
 static size_t g_batch_count = 0, g_batch_cap = 0;
+
+/* A collision only loses a cache hit. Only events created on this
+ * connection can be cached, and a new recording clears completion. */
+typedef struct EventSlot {
+    uint64_t id;
+    uint64_t generation;
+    bool complete;
+} EventSlot;
+
+static EventSlot g_events[64];
+
+static EventSlot *event_slot(uint64_t id) {
+    return &g_events[id % (sizeof(g_events) / sizeof(g_events[0]))];
+}
 
 static HostRegRec *g_host_regs = NULL;
 static size_t g_host_reg_count = 0, g_host_reg_cap = 0;
@@ -216,7 +244,7 @@ static int ensure_engine_ready_locked(void) {
 static int find_slab_by_cpu(uint64_t cpu_ptr, uint64_t *out_gpu_va) {
     for (size_t i = 0; i < g_slab_count; ++i) {
         SlabInfo *s = &g_slabs[i];
-        if (!s->cpu_base) continue;
+        if (!s->cpu_base || i == g_cached_slab) continue;
         uint64_t base = (uint64_t)(uintptr_t)s->cpu_base;
         if (cpu_ptr >= base && cpu_ptr < base + s->size_bytes) {
             if (out_gpu_va) *out_gpu_va = s->gpu_va + (cpu_ptr - base);
@@ -229,7 +257,7 @@ static int find_slab_by_cpu(uint64_t cpu_ptr, uint64_t *out_gpu_va) {
 static int find_slab_by_gpu(uint64_t gpu_va, uint64_t *out_cpu_ptr) {
     for (size_t i = 0; i < g_slab_count; ++i) {
         SlabInfo *s = &g_slabs[i];
-        if (!s->cpu_base) continue;
+        if (!s->cpu_base || i == g_cached_slab) continue;
         if (gpu_va >= s->gpu_va && gpu_va < s->gpu_va + s->size_bytes) {
             if (out_cpu_ptr) *out_cpu_ptr = (uint64_t)(uintptr_t)s->cpu_base + (gpu_va - s->gpu_va);
             return 1;
@@ -365,11 +393,12 @@ static int alloc_new_slab_locked(uint64_t min_size, int dedicated, size_t *out_i
     SlabInfo *s = &g_slabs[idx];
     memset(s, 0, sizeof(*s));
     s->slab_id = resp.slab_id;
+    s->generation = g_ipc.generation;
     s->gpu_va = resp.gpu_va;
     s->size_bytes = resp.size_bytes;
     s->cpu_base = (uint8_t *)cpu;
     s->dedicated = dedicated;
-    slab_add_free_range(s, 0, resp.size_bytes);
+    if (!dedicated) slab_add_free_range(s, 0, resp.size_bytes);
     *out_idx = idx;
     return BS_CUDA_SUCCESS;
 }
@@ -536,56 +565,63 @@ static uint32_t parse_ptx_type_size(const char *s, uint32_t *out_align) {
     return elem_sz * count;
 }
 
-static void parse_kernel_params_from_ptx(const char *ptx, KernelRec *k) {
-    if (!ptx || !k->name) return;
-    /* Find .entry <name>( */
+static void parse_kernel_params(const char *lp, const char *rp, KernelRec *k) {
+    uint32_t off = 0;
+    uint32_t cap = 16;
+    k->params = (ParamLayout *)calloc(cap, sizeof(ParamLayout));
+    k->param_count = 0;
+
+    const char *cur = lp + 1;
+    while (cur < rp) {
+        const char *ps = memmem(cur, (size_t)(rp - cur), ".param", 6);
+        if (!ps) break;
+        const char *comma = memchr(ps, ',', (size_t)(rp - ps));
+        const char *item_end = comma ? comma : rp;
+        size_t ilen = (size_t)(item_end - (ps + 6));
+        char *item = (char *)malloc(ilen + 1);
+        memcpy(item, ps + 6, ilen);
+        item[ilen] = '\0';
+
+        uint32_t al = 1;
+        uint32_t sz = parse_ptx_type_size(item, &al);
+        free(item);
+
+        off = align_up_u32(off, al);
+        if (k->param_count == cap) {
+            cap *= 2;
+            k->params = (ParamLayout *)realloc(k->params, cap * sizeof(ParamLayout));
+        }
+        k->params[k->param_count].offset = off;
+        k->params[k->param_count].size = sz;
+        k->params[k->param_count].can_be_ptr = (sz == 8) ? 1 : 0;
+        k->param_count++;
+        off += sz;
+        cur = comma ? (comma + 1) : rp;
+    }
+}
+
+/* Scan each module once. Keep the Wine bridge's eight-byte pointer heuristic
+ * even for arguments that PTX declares as plain integers. */
+static void parse_module_params(const char *ptx, ModuleRec *mod) {
+    size_t remaining = mod->kernel_count;
     const char *p = ptx;
-    size_t nlen = strlen(k->name);
-    while ((p = strstr(p, ".entry")) != NULL) {
-        const char *q = p + 6;
-        if (!isspace((unsigned char)*q)) { p += 6; continue; }
-        while (*q && isspace((unsigned char)*q)) q++;
-        if (strncmp(q, k->name, nlen) == 0 && (isspace((unsigned char)q[nlen]) || q[nlen] == '(')) {
-            const char *lp = strchr(q + nlen, '(');
-            if (!lp) break;
-            const char *rp = strchr(lp, ')');
-            if (!rp) break;
-            /* Parse each .param item inside (lp+1 .. rp) */
-            uint32_t off = 0;
-            uint32_t cap = 16;
-            k->params = (ParamLayout *)calloc(cap, sizeof(ParamLayout));
-            k->param_count = 0;
-
-            const char *cur = lp + 1;
-            while (cur < rp) {
-                const char *ps = strstr(cur, ".param");
-                if (!ps || ps >= rp) break;
-                const char *comma = memchr(ps, ',', (size_t)(rp - ps));
-                const char *item_end = comma ? comma : rp;
-                size_t ilen = (size_t)(item_end - (ps + 6));
-                char *item = (char *)malloc(ilen + 1);
-                memcpy(item, ps + 6, ilen);
-                item[ilen] = '\0';
-
-                uint32_t al = 1;
-                uint32_t sz = parse_ptx_type_size(item, &al);
-                free(item);
-
-                off = align_up_u32(off, al);
-                if (k->param_count == cap) {
-                    cap *= 2;
-                    k->params = (ParamLayout *)realloc(k->params, cap * sizeof(ParamLayout));
-                }
-                k->params[k->param_count].offset = off;
-                k->params[k->param_count].size = sz;
-                k->params[k->param_count].can_be_ptr = (sz == 8) ? 1 : 0;
-                k->param_count++;
-                off += sz;
-                cur = comma ? (comma + 1) : rp;
-            }
+    while (remaining && (p = strstr(p, ".entry")) != NULL) {
+        p += 6;
+        if (!isspace((unsigned char)*p)) continue;
+        while (isspace((unsigned char)*p)) ++p;
+        for (size_t i = 0; i < mod->kernel_count; ++i) {
+            KernelRec *k = &mod->kernels[i];
+            if (!k->name || k->params) continue;
+            size_t len = strlen(k->name);
+            if (strncmp(p, k->name, len) != 0 ||
+                !(isspace((unsigned char)p[len]) || p[len] == '(')) continue;
+            const char *lp = strchr(p + len, '(');
+            const char *rp = lp ? strchr(lp, ')') : NULL;
+            if (!rp) return;
+            parse_kernel_params(lp, rp, k);
+            --remaining;
             break;
         }
-        p += 6;
     }
 }
 
@@ -626,6 +662,37 @@ static void unmap_slab(SlabInfo *slab) {
     memset(slab, 0, sizeof(*slab));
 }
 
+/* g_lock serializes all calls on this socket. A live idle connection has
+ * no bytes to read. Check for an EOF even before the next IPC call. */
+static bool connection_live_locked(uint64_t generation) {
+    if (g_ipc.fd < 0 || generation != g_ipc.generation) return false;
+    char byte;
+    return recv(g_ipc.fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 &&
+           (errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
+static bool memory_under_pressure(void) {
+#ifdef __APPLE__
+    int level = 0;
+    size_t len = sizeof(level);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &len, NULL, 0) == 0)
+        return level > 1; /* warning or critical */
+#endif
+    return false;
+}
+
+static int evict_cached_slab_locked(void) {
+    if (g_cached_slab == SIZE_MAX) return BS_CUDA_SUCCESS;
+    SlabInfo *s = &g_slabs[g_cached_slab];
+    if (s->generation == g_ipc.generation && g_ipc.fd >= 0) {
+        int err = release_engine_slab_locked(s->slab_id);
+        if (err != BS_CUDA_SUCCESS && g_ipc.fd >= 0) return err;
+    }
+    unmap_slab(s);
+    g_cached_slab = SIZE_MAX;
+    return BS_CUDA_SUCCESS;
+}
+
 static void free_module_rec(ModuleRec *mod) {
     if (!mod) return;
     for (size_t k = 0; k < mod->kernel_count; ++k) {
@@ -648,11 +715,14 @@ static void reset_client_state_locked(int reset_modules) {
         if (!s->cpu_base) continue;
         unmap_slab(s);
     }
+    g_cached_slab = SIZE_MAX;
     free(g_slabs); g_slabs = NULL; g_slab_count = g_slab_cap = 0;
     free(g_allocs); g_allocs = NULL; g_alloc_count = g_alloc_cap = 0;
     for (size_t i = 0; i < g_batch_count; ++i) free(g_batches[i].buf);
     free(g_batches); g_batches = NULL; g_batch_count = g_batch_cap = 0;
     free(g_host_regs); g_host_regs = NULL; g_host_reg_count = g_host_reg_cap = 0;
+    memset(g_events, 0, sizeof(g_events));
+    for (size_t i = 0; i < g_func_map_count; ++i) g_func_map[i]->attrs_generation = 0;
     if (reset_modules) {
         for (size_t i = 0; i < g_mod_count; ++i) {
             free_module_rec(g_modules[i]);
@@ -681,6 +751,10 @@ static int unix_shutdown(void *args) {
     return 0;
 }
 
+static int slab_is_completely_free(const SlabInfo *s) {
+    return s->cpu_base && s->free_count == 1 && s->frees[0].off == 0 && s->frees[0].len == s->size_bytes;
+}
+
 static int alloc_mem_locked(uint64_t size, uint64_t *out_cpu, uint64_t *out_gpu) {
     int err = ensure_engine_ready_locked();
     if (err != BS_CUDA_SUCCESS) {
@@ -689,50 +763,62 @@ static int alloc_mem_locked(uint64_t size, uint64_t *out_cpu, uint64_t *out_gpu)
         return err;
     }
 
+    if (size > UINT64_MAX - (BAMBUSCAN_PAGE_SIZE - 1)) return BS_CUDA_ERROR_MEMORY_ALLOCATION;
     uint64_t sz = size ? align_up_u64(size, ALLOC_ALIGN) : ALLOC_ALIGN;
     int dedicated = (sz > (DEFAULT_ARENA_SLAB_BYTES / 2ull));
-    size_t found_slab = (size_t)-1;
-    uint64_t found_off = 0;
+    size_t found_slab = SIZE_MAX;
+    size_t range = 0;
 
+    if (g_cached_slab != SIZE_MAX) {
+        SlabInfo *cached = &g_slabs[g_cached_slab];
+        bool expired = time(NULL) - g_cached_at >= 5;
+        if (expired || cached->generation != g_ipc.generation || g_ipc.fd < 0) {
+            err = evict_cached_slab_locked();
+            if (err != BS_CUDA_SUCCESS) return err;
+        } else if (dedicated && cached->size_bytes == align_up_u64(sz, BAMBUSCAN_PAGE_SIZE) &&
+                   !memory_under_pressure() && connection_live_locked(cached->generation)) {
+            found_slab = g_cached_slab;
+            g_cached_slab = SIZE_MAX;
+        }
+    }
     if (!dedicated) {
         for (size_t i = 0; i < g_slab_count; ++i) {
             SlabInfo *s = &g_slabs[i];
             if (s->dedicated) continue;
+            if (s->generation != g_ipc.generation || g_ipc.fd < 0) {
+                if (slab_is_completely_free(s)) unmap_slab(s);
+                continue;
+            }
             for (size_t j = 0; j < s->free_count; ++j) {
                 if (s->frees[j].len >= sz) {
                     found_slab = i;
-                    found_off = s->frees[j].off;
-                    s->frees[j].off += sz;
-                    s->frees[j].len -= sz;
-                    if (s->frees[j].len == 0) {
-                        memmove(&s->frees[j], &s->frees[j + 1], (s->free_count - j - 1) * sizeof(FreeRange));
-                        s->free_count--;
-                    }
+                    range = j;
                     break;
                 }
             }
-            if (found_slab != (size_t)-1) break;
+            if (found_slab != SIZE_MAX) break;
         }
     }
 
-    if (found_slab == (size_t)-1) {
-        err = alloc_new_slab_locked(sz, dedicated, &found_slab);
-        if (err != BS_CUDA_SUCCESS) {
-            if (out_cpu) *out_cpu = 0;
-            if (out_gpu) *out_gpu = 0;
-            return err;
-        }
-        SlabInfo *s = &g_slabs[found_slab];
-        found_off = s->frees[0].off;
-        s->frees[0].off += sz;
-        s->frees[0].len -= sz;
-        if (s->frees[0].len == 0) {
-            memmove(&s->frees[0], &s->frees[1], (s->free_count - 1) * sizeof(FreeRange));
-            s->free_count--;
-        }
+    if (found_slab == SIZE_MAX) {
+        /* Reclaim idle memory before asking Metal for another mapping. */
+        err = evict_cached_slab_locked();
+        if (err == BS_CUDA_SUCCESS) err = alloc_new_slab_locked(sz, dedicated, &found_slab);
+        if (err != BS_CUDA_SUCCESS) return err;
     }
 
     SlabInfo *s = &g_slabs[found_slab];
+    uint64_t found_off = 0;
+    if (!dedicated) {
+        FreeRange *r = &s->frees[range];
+        found_off = r->off;
+        r->off += sz;
+        r->len -= sz;
+        if (!r->len) {
+            memmove(r, r + 1, (s->free_count - range - 1) * sizeof(*r));
+            --s->free_count;
+        }
+    }
     uint64_t cpu_ptr = (uint64_t)(uintptr_t)(s->cpu_base + found_off);
     uint64_t gpu_va = s->gpu_va + found_off;
 
@@ -741,35 +827,46 @@ static int alloc_mem_locked(uint64_t size, uint64_t *out_cpu, uint64_t *out_gpu)
         g_allocs = (AllocRec *)realloc(g_allocs, nc * sizeof(AllocRec));
         g_alloc_cap = nc;
     }
-    g_allocs[g_alloc_count++] = (AllocRec){ cpu_ptr, gpu_va, sz, found_slab, found_off };
+    g_allocs[g_alloc_count++] = (AllocRec){ cpu_ptr, gpu_va, sz, size, found_slab, found_off };
     if (out_cpu) *out_cpu = cpu_ptr;
     if (out_gpu) *out_gpu = gpu_va;
     return BS_CUDA_SUCCESS;
 }
 
-static int slab_is_completely_free(const SlabInfo *s) {
-    return s->cpu_base && s->free_count == 1 && s->frees[0].off == 0 && s->frees[0].len == s->size_bytes;
-}
-
-static int free_mem_locked(uint64_t ptr) {
-    if (!ptr) return BS_CUDA_SUCCESS;
-    int err = flush_all_streams_locked(1);
-    if (err != BS_CUDA_SUCCESS) return err;
+/* Caller holds g_lock across the successful device sync and this release. */
+static int free_synced_mem_locked(uint64_t ptr) {
     for (size_t i = 0; i < g_alloc_count; ++i) {
         if (g_allocs[i].cpu_ptr == ptr || g_allocs[i].gpu_va == ptr) {
             SlabInfo *s = &g_slabs[g_allocs[i].slab_idx];
             if (s->dedicated) {
-                err = release_engine_slab_locked(s->slab_id);
-                if (err != BS_CUDA_SUCCESS) return err;
-                unmap_slab(s);
+                if (s->generation == g_ipc.generation) {
+                    int err = evict_cached_slab_locked();
+                    if (err != BS_CUDA_SUCCESS) return err;
+                }
+                /* Eviction can reconnect. The old engine owns all its slab IDs. */
+                if (s->generation != g_ipc.generation || g_ipc.fd < 0) {
+                    unmap_slab(s);
+                } else if (s->size_bytes <= MAX_CACHED_SLAB_BYTES && !memory_under_pressure()) {
+                    g_cached_slab = g_allocs[i].slab_idx;
+                    g_cached_at = time(NULL);
+                } else {
+                    int err = release_engine_slab_locked(s->slab_id);
+                    if (err != BS_CUDA_SUCCESS) return err;
+                    unmap_slab(s);
+                }
                 g_allocs[i] = g_allocs[--g_alloc_count];
             } else {
                 slab_add_free_range(s, g_allocs[i].off, g_allocs[i].size_bytes);
                 g_allocs[i] = g_allocs[--g_alloc_count];
                 if (slab_is_completely_free(s)) {
+                    if (s->generation != g_ipc.generation) {
+                        unmap_slab(s);
+                        return BS_CUDA_SUCCESS;
+                    }
                     size_t empty_arenas = 0;
                     for (size_t k = 0; k < g_slab_count; ++k) {
-                        if (!g_slabs[k].dedicated && slab_is_completely_free(&g_slabs[k])) {
+                        if (g_slabs[k].generation == g_ipc.generation &&
+                            !g_slabs[k].dedicated && slab_is_completely_free(&g_slabs[k])) {
                             empty_arenas++;
                         }
                     }
@@ -783,6 +880,12 @@ static int free_mem_locked(uint64_t ptr) {
         }
     }
     return BS_CUDA_ERROR_INVALID_VALUE;
+}
+
+static int free_mem_locked(uint64_t ptr) {
+    if (!ptr) return BS_CUDA_SUCCESS;
+    int err = flush_all_streams_locked(1);
+    return err == BS_CUDA_SUCCESS ? free_synced_mem_locked(ptr) : err;
 }
 
 static int unix_alloc(void *args) {
@@ -890,6 +993,23 @@ static int unix_memcpy_2d(void *args) {
     return 0;
 }
 
+static int fill_shared_memory_locked(uint64_t gpu, CudartMemsetArgs *a) {
+    for (size_t i = 0; i < g_alloc_count; ++i) {
+        const AllocRec *alloc = &g_allocs[i];
+        uint64_t offset = gpu - alloc->gpu_va;
+        if (offset >= alloc->requested_bytes) continue;
+        if (a->count_bytes > alloc->requested_bytes - offset) return BS_CUDA_ERROR_INVALID_VALUE;
+
+        /* Even an empty batch can have outstanding submissions in Metal. */
+        int err = flush_stream_locked(a->stream_handle, 1);
+        if (err != BS_CUDA_SUCCESS) return err;
+        if (g_slabs[alloc->slab_idx].generation != g_ipc.generation) return BS_CUDA_ERROR_LAUNCH_FAILED;
+        memset((void *)(uintptr_t)(alloc->cpu_ptr + offset), a->value & 0xff, (size_t)a->count_bytes);
+        return BS_CUDA_SUCCESS;
+    }
+    return BS_CUDA_ERROR_INVALID_VALUE;
+}
+
 static int unix_memset(void *args) {
     CudartMemsetArgs *a = (CudartMemsetArgs *)args;
     pthread_mutex_lock(&g_lock);
@@ -901,6 +1021,11 @@ static int unix_memset(void *args) {
     uint64_t dst_gpu = ptr_to_gpu_va(a->dst, &is_dev);
     if (is_dev) {
         StreamBatch *sb = get_or_create_batch_locked(a->stream_handle);
+        if (!a->is_async && !sb->op_count && a->count_bytes <= CPU_FILL_MAX_BYTES) {
+            a->cuda_err = fill_shared_memory_locked(dst_gpu, a);
+            pthread_mutex_unlock(&g_lock);
+            return 0;
+        }
         batch_ensure_space(sb, sizeof(BsBatchMemsetOp));
         BsBatchMemsetOp op;
         memset(&op, 0, sizeof(op));
@@ -917,8 +1042,13 @@ static int unix_memset(void *args) {
             err = flush_batch_locked(sb, 0);
         }
     } else {
-        void *d_cpu = (void *)(uintptr_t)a->dst;
-        memset(d_cpu, a->value & 0xFF, (size_t)a->count_bytes);
+        SlabInfo *idle = g_cached_slab == SIZE_MAX ? NULL : &g_slabs[g_cached_slab];
+        if (idle && (a->dst - (uintptr_t)idle->cpu_base < idle->size_bytes ||
+                     a->dst - idle->gpu_va < idle->size_bytes)) {
+            err = BS_CUDA_ERROR_INVALID_VALUE;
+        } else {
+            memset((void *)(uintptr_t)a->dst, a->value & 0xFF, (size_t)a->count_bytes);
+        }
     }
     a->cuda_err = err;
     pthread_mutex_unlock(&g_lock);
@@ -929,6 +1059,7 @@ static int unix_mem_info(void *args) {
     CudartMemInfoArgs *a = (CudartMemInfoArgs *)args;
     pthread_mutex_lock(&g_lock);
     int err = ensure_engine_ready_locked();
+    if (err == BS_CUDA_SUCCESS) err = evict_cached_slab_locked();
     if (err == BS_CUDA_SUCCESS) {
         uint32_t st = BS_ERR_IO;
         void *resp = NULL;
@@ -1108,8 +1239,8 @@ static int unix_register_fatbin(void *args) {
         memcpy(kr->name, rb + roff, ki.name_len);
         kr->name[ki.name_len] = '\0';
         roff += align_up_u32(ki.name_len, 8);
-        parse_kernel_params_from_ptx(best_ptx, kr);
     }
+    parse_module_params(best_ptx, mod);
     free(best_ptx);
     free(resp_raw);
 
@@ -1191,6 +1322,7 @@ static int unix_register_func(void *args) {
     }
     if (!found->compile_ok) CUDA_TRACE("register %s: Metal compile FAILED, launches will error\n", dname);
     found->host_fun = a->host_fun;
+    found->attrs_generation = 0;
     int replaced = 0;
     for (size_t i = 0; i < g_func_map_count; ++i) {
         if (g_func_map[i]->host_fun == a->host_fun) { g_func_map[i] = found; replaced = 1; break; }
@@ -1371,6 +1503,11 @@ static int unix_func_get_attrs(void *args) {
     pthread_mutex_lock(&g_lock);
     KernelRec *kr = lookup_kernel_by_host(a->func);
     if (!kr) { a->cuda_err = BS_CUDA_ERROR_INVALID_DEVICE_FUNCTION; pthread_mutex_unlock(&g_lock); return 0; }
+    if (kr->attrs_generation && connection_live_locked(kr->attrs_generation)) {
+        *a = kr->attrs;
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
     BsFuncAttrsReq req = { kr->kernel_handle };
     uint32_t st = BS_ERR_IO;
     void *resp = NULL;
@@ -1389,6 +1526,8 @@ static int unix_func_get_attrs(void *args) {
         a->max_dyn_shared_bytes = (int32_t)(g_init_resp.max_threadgroup_mem_bytes > fr.shared_size_bytes
             ? g_init_resp.max_threadgroup_mem_bytes - fr.shared_size_bytes : 0);
         a->cuda_err = BS_CUDA_SUCCESS;
+        kr->attrs = *a;
+        kr->attrs_generation = g_ipc.generation;
     } else {
         a->cuda_err = BS_CUDA_ERROR_INVALID_DEVICE_FUNCTION;
     }
@@ -1490,6 +1629,7 @@ static int unix_event_create(void *args) {
         BsEventCreateResp er;
         memcpy(&er, resp, sizeof(er));
         a->event_handle = er.event_id;
+        *event_slot(er.event_id) = (EventSlot){er.event_id, g_ipc.generation, false};
         a->cuda_err = BS_CUDA_SUCCESS;
     } else {
         a->cuda_err = map_bs_err(st);
@@ -1502,6 +1642,8 @@ static int unix_event_create(void *args) {
 static int unix_event_destroy(void *args) {
     CudartEventArgs *a = (CudartEventArgs *)args;
     pthread_mutex_lock(&g_lock);
+    EventSlot *slot = event_slot(a->event_handle);
+    if (slot->id == a->event_handle) *slot = (EventSlot){0};
     BsEventOpReq req = { a->event_handle };
     uint32_t st = BS_ERR_IO;
     bs_ipc_call(&g_ipc, BS_CMD_EVENT_DESTROY, &req, sizeof(req), &st, NULL, NULL, NULL);
@@ -1513,6 +1655,8 @@ static int unix_event_destroy(void *args) {
 static int unix_event_record(void *args) {
     CudartEventArgs *a = (CudartEventArgs *)args;
     pthread_mutex_lock(&g_lock);
+    EventSlot *slot = event_slot(a->event_handle);
+    if (slot->id == a->event_handle) slot->complete = false;
     int err = flush_stream_locked(a->stream_handle, 0);
     if (err == BS_CUDA_SUCCESS) {
         BsEventRecordReq req = { a->event_handle, a->stream_handle };
@@ -1543,10 +1687,18 @@ static int unix_event_sync(void *args) {
 static int unix_event_query(void *args) {
     CudartEventArgs *a = (CudartEventArgs *)args;
     pthread_mutex_lock(&g_lock);
+    EventSlot *slot = event_slot(a->event_handle);
+    if (slot->id == a->event_handle && slot->complete && connection_live_locked(slot->generation)) {
+        a->cuda_err = BS_CUDA_SUCCESS;
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
     BsEventOpReq req = { a->event_handle };
     uint32_t st = BS_ERR_IO;
     int rc = bs_ipc_call(&g_ipc, BS_CMD_EVENT_QUERY, &req, sizeof(req), &st, NULL, NULL, NULL);
     a->cuda_err = (rc != 0) ? BS_CUDA_ERROR_LAUNCH_FAILED : map_bs_err(st);
+    if (slot->id == a->event_handle && slot->generation == g_ipc.generation)
+        slot->complete = a->cuda_err == BS_CUDA_SUCCESS;
     pthread_mutex_unlock(&g_lock);
     return 0;
 }
@@ -1856,7 +2008,7 @@ static int unix_host_unregister(void *args) {
             }
             uint64_t dev_cpu = ptr_to_cpu_ptr(g_host_regs[i].dev_ptr, NULL);
             memcpy((void *)(uintptr_t)g_host_regs[i].host_ptr, (const void *)(uintptr_t)dev_cpu, (size_t)g_host_regs[i].size_bytes);
-            a->cuda_err = free_mem_locked(dev_cpu);
+            a->cuda_err = free_synced_mem_locked(dev_cpu);
             if (a->cuda_err == BS_CUDA_SUCCESS) g_host_regs[i] = g_host_regs[--g_host_reg_count];
             pthread_mutex_unlock(&g_lock);
             return 0;

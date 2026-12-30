@@ -15,10 +15,10 @@ import tempfile
 import time
 
 if __package__:
-    from .profile_report import RECORD, Timeline, report, timeline_html
+    from .profile_report import RECORD, Timeline, ingest_timelines, report, timeline_html
     from .scan_windows import read_windows
 else:
-    from profile_report import RECORD, Timeline, report, timeline_html
+    from profile_report import RECORD, Timeline, ingest_timelines, report, timeline_html
     from scan_windows import read_windows
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -55,40 +55,64 @@ def render(session, windows, launched, done):
     _render(session, windows, launched, done, preview=False, allow_partial=True)
 
 
-def _render(session, windows, launched, done, *, preview, allow_partial):
+def _trace_files(session):
     paths = []
+    identities = set()
     incomplete = False
     for path in sorted((session / "samples").glob("bridge-*.s1trace")):
         try:
-            size = path.lstat().st_size
+            stat = path.lstat()
         except FileNotFoundError:
             incomplete = True
             continue
+        identities.add((stat.st_dev, stat.st_ino))
+        size = stat.st_size
         if size < RECORD.size or size % RECORD.size:
             incomplete = True
         if size >= RECORD.size:
             paths.append(path)
-    if not paths:
-        return
+    return paths, identities, incomplete
+
+
+def _render(session, windows, launched, done, *, preview, allow_partial):
+    eligible = []
     for w in windows:
         key = w.start_ns, w.end_ns
         if (key in done or w.paused_ns is None or
                 not launched <= w.start_ns <= w.end_ns <= w.paused_ns or
                 (w.started_ns is not None and not launched <= w.started_ns <= w.start_ns)):
             continue
-        if not allow_partial and (not w.complete or incomplete):
-            continue
-        data = Timeline(w)
-        try:
-            data.ingest(paths)
-        except FileNotFoundError:
+        if allow_partial or w.complete:
+            eligible.append(w)
+    if not eligible:
+        return
+
+    # A trace may rotate or shrink mid-read. Retry once with fresh paths and
+    # counters so records from a discarded snapshot cannot be counted twice.
+    expected = set()
+    for _ in range(2):
+        paths, identities, incomplete = _trace_files(session)
+        # A rename preserves file identity. Losing a process makes the report partial.
+        incomplete |= not expected.issubset(identities)
+        if not paths or (incomplete and not allow_partial):
             return
+        expected = identities
+        timelines = [Timeline(w) for w in eligible]
+        try:
+            ingest_timelines(timelines, paths)
+            break
+        except FileNotFoundError:
+            continue
         except ValueError as error:
-            # A concurrent truncation can invalidate a size-bounded read.
-            # Keep format, privacy and clock errors fatal.
-            if str(error) in ("Empty trace", "Trace changed during read"):
-                return
-            raise
+            if str(error) not in ("Empty trace", "Trace changed during read"):
+                raise
+    else:
+        return
+    for data in timelines:
+        w = data.window
+        key = w.start_ns, w.end_ns
+        if key in done:
+            continue
         if (not data.sources or data.first is None or data.first < launched
                 or data.first > w.end_ns or data.last < w.start_ns):
             continue

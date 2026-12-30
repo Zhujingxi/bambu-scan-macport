@@ -31,6 +31,11 @@ def sample(offset, ns, units, kind, error=0):
     return (T+offset*MS, ns, units, kind, error)
 
 
+def span(left, right):
+    first, last = T+left*MS, T+(right-1)*MS
+    return Window(first, last, [first, last], True, 0, 0, 0, first, T+right*MS)
+
+
 class LiveTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -71,6 +76,68 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(data.total("wait_ns"), 28*MS)
         self.assertEqual(data.total("lock_ge_1us_ns"), MS)
         self.assertEqual(data.total("other_ipc_ns"), MS)
+
+    def test_nested_and_adjacent_windows_match_independent_ingestion(self):
+        self.write_trace(sample(-10, 0, 1, pr.START),
+                         sample(0, 0, 1, pr.LAUNCH),
+                         sample(10, 10*MS, 1, pr.STREAM),
+                         sample(10, 0, 1, pr.LAUNCH),
+                         sample(15, 5*MS, 1, pr.DEVICE),
+                         sample(20, 0, 1, pr.LAUNCH),
+                         sample(35, 0, 1, pr.LAUNCH),
+                         sample(45, 55*MS, 3, pr.LOCK),
+                         sample(48, 0, 0, pr.FULL))
+        other = self.trace.with_name("bridge-2-test.s1trace")
+        other.write_bytes(b"".join(pr.RECORD.pack(*row) for row in (
+            sample(12, 0, 1, pr.START), sample(19, 6*MS, 0, pr.EVENT),
+            sample(25, 0, 0, pr.END))))
+        other.chmod(0o600)
+        paths = [self.trace, other]
+        scans = [span(10, 20), span(-5, 40), span(0, 10), span(50, 60)]
+        timelines = [pr.Timeline(w) for w in scans]
+        pr.ingest_timelines(timelines, paths)
+        second, outer, first, later = timelines
+        self.assertEqual([data.total("launches") for data in timelines], [1, 4, 1, 0])
+        self.assertEqual(first.total("stream_syncs"), 0)
+        self.assertEqual(first.total("stream_wait_ns"), 10*MS)
+        self.assertEqual(second.total("stream_syncs"), 1)
+        self.assertEqual(second.total("stream_wait_ns"), 0)
+        self.assertEqual(list(second.calls[pr.STREAM]), [])
+        self.assertEqual(list(second.calls[pr.DEVICE]), [5*MS])
+        self.assertEqual(second.lock_ns, 10*MS)
+        self.assertEqual(second.overlap_ns, 5*MS)
+        self.assertEqual(outer.overlap_ns, 15*MS)
+        self.assertEqual([data.sources for data in timelines], [2, 2, 1, 0])
+        self.assertTrue(later.truncated and later.pending)
+        self.assertEqual(later.last, T+45*MS)
+        for data in timelines:
+            single = pr.Timeline(data.window)
+            single.ingest(paths)
+            self.assertEqual(vars(data), vars(single))
+            self.assertEqual(pr.report(data), pr.report(single))
+            self.assertEqual(pr.timeline_html(data), pr.timeline_html(single))
+
+    def test_render_reads_each_trace_once_and_keeps_scan_order(self):
+        other = self.trace.with_name("bridge-2-test.s1trace")
+        other.write_bytes(self.trace.read_bytes() + b"partial")
+        other.chmod(0o600)
+        scans = [span(10, 20), span(0, 10)]
+        done = set()
+        with patch.object(pr, "records", wraps=pr.records) as read, \
+                contextlib.redirect_stdout(io.StringIO()):
+            lp.render(self.root, scans, LAUNCHED, done)
+            self.assertEqual([call.args[0] for call in read.call_args_list], [self.trace, other])
+            self.assertEqual(len(list(self.root.glob("partial-*"))), 2)
+            other.write_bytes(self.trace.read_bytes())
+            read.reset_mock()
+            lp.render(self.root, scans + scans, LAUNCHED, done)
+            self.assertEqual(read.call_count, 2)
+            first, second = sorted(self.root.glob("scan-*/report.md"))
+            self.assertIn("0 kernel launches", first.read_text())
+            self.assertIn("2 kernel launches", second.read_text())
+            read.reset_mock()
+            lp.render(self.root, scans, LAUNCHED, done)
+            read.assert_not_called()
 
     def test_call_percentiles_do_not_count_fragments(self):
         data = pr.Timeline(window())
@@ -196,10 +263,56 @@ class LiveTests(unittest.TestCase):
         final, = self.root.glob("scan-*")
         self.assertIn("Final report", (final/"timeline.html").read_text())
 
+    def test_render_retries_rotated_trace_with_fresh_counters(self):
+        replacement = self.trace.with_name("bridge-2-test.s1trace")
+        read = pr.records
+
+        def rotate(path, **kwargs):
+            if path == self.trace:
+                rows = read(path, **kwargs)
+                yield next(rows)
+                yield next(rows)
+                rows.close()
+                path.rename(replacement)
+                raise ValueError("Trace changed during read")
+            yield from read(path, **kwargs)
+
+        scans = [span(0, 10), span(10, 20)]
+        done = set()
+        with patch.object(pr, "records", side_effect=rotate) as reads, \
+                patch.object(lp, "report", wraps=lp.report) as reports, \
+                contextlib.redirect_stdout(io.StringIO()):
+            lp.render(self.root, iter(scans), LAUNCHED, done)
+        self.assertEqual([call.args[0] for call in reads.call_args_list], [self.trace, replacement])
+        self.assertEqual([call.args[0].total("launches") for call in reports.call_args_list], [1, 0])
+        self.assertEqual(done, {(w.start_ns, w.end_ns) for w in scans})
+        self.assertEqual(len(list(self.root.glob("scan-*"))), 2)
+
+    def test_render_marks_missing_trace_incomplete_after_retry(self):
+        missing = self.trace.with_name("bridge-2-test.s1trace")
+        missing.write_bytes(self.trace.read_bytes())
+        missing.chmod(0o600)
+        read = pr.records
+
+        def delete_on_open(path, **kwargs):
+            if path == missing:
+                path.unlink()
+            yield from read(path, **kwargs)
+
+        done = set()
+        with patch.object(pr, "records", side_effect=delete_on_open), \
+                contextlib.redirect_stdout(io.StringIO()):
+            lp.render(self.root, [window()], LAUNCHED, done)
+        partial, = self.root.glob("partial-*")
+        self.assertIn("Incomplete scan", (partial / "report.md").read_text())
+        self.assertFalse(list(self.root.glob("scan-*")))
+        self.assertNotIn((T, T+20*MS), done)
+
     def test_recover_after_short_read_but_surface_permanent_errors(self):
         done = set()
-        with patch.object(pr.Timeline, "ingest", side_effect=ValueError("Trace changed during read")):
+        with patch.object(pr, "records", side_effect=ValueError("Trace changed during read")) as reads:
             lp.render(self.root, [window()], LAUNCHED, done)
+        self.assertEqual(reads.call_count, 2)
         self.assertFalse(done)
         self.write_trace(sample(-90, 0, 1, pr.START), sample(-95, 0, 0, pr.LAUNCH))
         with self.assertRaisesRegex(ValueError, "clock"):
