@@ -1,6 +1,8 @@
 """Run with python3 tests/launcher_test.py <path to packaged BambuScanLauncher>."""
+import getpass
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -44,6 +46,8 @@ def main(launcher):
             assert "listening on" in (base / "Logs/engine.log").read_text()
 
         prefix = base / "WinePrefix"
+        projects = prefix / "drive_c/users" / getpass.getuser() / "Documents/BambuScan/Projects"
+        assert projects.is_dir()
         studio = prefix / "drive_c/Program Files/Bambu Studio/bambu-studio.exe"
         if Path("/Applications/BambuStudio.app").exists():
             assert studio.is_symlink() and os.access(studio, os.X_OK)
@@ -52,8 +56,10 @@ def main(launcher):
         studio.unlink(missing_ok=True)
         studio.parent.mkdir(parents=True, exist_ok=True)
         studio.write_bytes(b"existing Windows Studio")
+        shutil.rmtree(projects)
         run("--headless-smoke")
         assert studio.read_bytes() == b"existing Windows Studio"
+        assert projects.is_dir()
 
         with subprocess.Popen(["/bin/sleep", "120"]) as unrelated:
             try:
